@@ -2317,3 +2317,331 @@ fn proof_note_carries_the_candidate_theorems_section_path() {
         }]
     );
 }
+
+#[test]
+fn math_in_text_arguments_has_its_own_delimiters() {
+    let root = r"\documentclass{article}
+\usepackage{mathtools}
+\begin{document}
+Inline $a+\text{value $x+\text{with \(y\)}$}+b$.
+
+\[
+  a+\textrm{value $x$}+\mbox{value \(y\)}+\hbox{value $z$}
+  \tag{case $n$}
+\]
+
+\begin{align}
+ a &= b+\text{with $x$}\\
+ \intertext{For $y$,}
+ c &= d\\
+ \shortintertext{For \(z\),}
+ e &= f\tag*{case $m$}
+\end{align}
+
+\[
+  \begin{multlined}
+     a+\text{value $x$}\\
+     b
+  \end{multlined}
+\]
+\end{document}";
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    assert!(result.damaged_regions.is_empty());
+    assert_eq!(result.snapshot.units.len(), 4);
+    assert!(!result
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("multlined")));
+}
+
+#[test]
+fn text_group_recovers_local_math_and_unknown_commands_inherit_math() {
+    let root = r"\begin{document}
+\[
+  \text{unclosed $x}+y
+\]
+
+\[
+  \unknown{not a text command $x$}
+\]
+
+\section{Following}
+\end{document}";
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "unclosed math, expected $",
+            "expected math delimiter \\]",
+            "expected math delimiter \\]",
+        ]
+    );
+    assert!(!result.snapshot.units.last().unwrap().is_damaged());
+}
+
+#[test]
+fn proof_titles_accept_reference_commands_and_keep_ambiguous_lists() {
+    let root = r"\documentclass{article}
+\usepackage{amsthm,hyperref,cleveref}
+\newtheorem{theorem}{Theorem}
+\begin{document}
+\section{A section}\label{sec:a}
+\begin{theorem}\label{thm:a}\label{alias:a}A.\end{theorem}
+\begin{theorem}\label{thm:b}B.\end{theorem}
+\begin{proof}[Proof of \Cref{thm:a}]A.\end{proof}
+\begin{proof}[Proof of \Cref*{thm:a}]A.\end{proof}
+\begin{proof}[Proof of \autoref{thm:a}]A.\end{proof}
+\begin{proof}[Proof of \nameref{thm:a}]A.\end{proof}
+\begin{proof}[Proof of \labelcref{thm:a}]A.\end{proof}
+\begin{proof}[Proof on \cpageref{thm:a}]A.\end{proof}
+\begin{proof}[Proof of \cref{sec:a, thm:a}]A.\end{proof}
+\begin{proof}[Proof of \cref{thm:a,thm:b}]Both.\end{proof}
+\begin{proof}[Proof of \cref{thm:a,alias:a}]A.\end{proof}
+\begin{proof}[Proof for \cref{sec:a,missing}]None.\end{proof}
+\end{document}";
+    let scan = Manuscript::new(&[("main.tex", root)]).result();
+    assert!(scan.clean, "{:?}", scan.diagnostics);
+    let relations = scan.proof_relations();
+    for relation in &relations[3..10] {
+        assert_eq!(
+            relation,
+            &Some(ScannedProofRelation::Reference {
+                label: "thm:a".into(),
+                theorem: 1,
+            })
+        );
+    }
+    for (index, keys, candidates) in [
+        (10, ["thm:a", "thm:b"], vec![1, 2]),
+        (11, ["thm:a", "alias:a"], vec![1]),
+        (12, ["sec:a", "missing"], vec![]),
+    ] {
+        assert_eq!(
+            relations[index],
+            Some(ScannedProofRelation::Unresolved {
+                ref_keys: keys.map(String::from).to_vec(),
+                candidate_theorems: candidates,
+            })
+        );
+    }
+}
+
+#[test]
+fn inline_paragraph_headings_preserve_theorem_and_proof_spans() {
+    let theorem = r"\begin{theorem}\label{thm:a}
+A statement.
+
+\paragraph[Short]{A detail} More detail.
+
+\subparagraph*{A subdetail} Still part of the statement.
+\end{theorem}";
+    let proof = r"\begin{proof}[Proof of \ref{thm:a}]
+An argument.
+
+\paragraph*{A case} End of the argument.
+
+\subparagraph{A subcase} Still part of the proof.
+\end{proof}";
+    let root = format!(
+        "\\documentclass{{article}}\n\\usepackage{{amsthm}}\n\\newtheorem{{theorem}}{{Theorem}}\n\\begin{{document}}\n\\section{{Start}}\n{theorem}\n{proof}\n\n\\paragraph{{Outside}} Outside text.\n\\end{{document}}"
+    );
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    let snapshot = &result.snapshot;
+    assert_eq!(
+        snapshot
+            .units
+            .iter()
+            .map(|unit| unit.kind)
+            .collect::<Vec<_>>(),
+        [
+            UnitKind::Heading,
+            UnitKind::Theorem,
+            UnitKind::Proof,
+            UnitKind::Heading,
+            UnitKind::Paragraph
+        ]
+    );
+    assert_eq!(fragments(snapshot, 1), [("main.tex", theorem)]);
+    assert_eq!(fragments(snapshot, 2), [("main.tex", proof)]);
+    assert!(snapshot.units[1..3]
+        .iter()
+        .all(|unit| unit.nested_blocks.is_empty()));
+    assert!(matches!(
+        result.proof_relations()[2],
+        Some(ScannedProofRelation::Reference { theorem: 1, .. })
+    ));
+}
+
+#[test]
+fn beamer_frames_keep_nested_content_labels_and_section_paths() {
+    let frame = r"\begin{frame}<1->[label={frm:main}]{A {title}}{A subtitle}
+\label{frm:body}
+First paragraph.
+
+Second paragraph.
+\begin{theorem}\label{thm:frame}
+A statement.
+\end{theorem}
+\begin{proof}
+An argument.
+\end{proof}
+\begin{figure}
+\centering
+A figure.
+\caption{An example}\label{fig:frame}
+\end{figure}
+
+Final paragraph.
+\end{frame}";
+    let fragile = r"\begin{frame}[fragile,label=frm:code]{Code}
+\begin{verbatim}
+unclosed $ { \end{proof}
+\label{fake}
+\end{verbatim}
+\end{frame}";
+    let root = format!(
+        "\\documentclass{{beamer}}\n\\begin{{document}}\n\\section{{First}}\n{frame}\n\\subsection{{Code}}\n{fragile}\n\\againframe<1>{{frm:main}}\n\\begin{{frame}}\\frametitle[Short]{{Last title}}\\framesubtitle{{Last subtitle}}End.\\end{{frame}}\n\\end{{document}}"
+    );
+    let manuscript = Manuscript::new(&[("main.tex", &root)]);
+    let snapshot = manuscript.scan();
+    assert_eq!(
+        snapshot
+            .units
+            .iter()
+            .map(|unit| unit.kind)
+            .collect::<Vec<_>>(),
+        [
+            UnitKind::Heading,
+            UnitKind::Frame,
+            UnitKind::Heading,
+            UnitKind::Frame,
+            UnitKind::Frame
+        ]
+    );
+    assert_eq!(fragments(&snapshot, 1), [("main.tex", frame)]);
+    assert_eq!(fragments(&snapshot, 3), [("main.tex", fragile)]);
+    let heading = snapshot.units[1].frame().unwrap();
+    assert_eq!(heading.overlay.as_deref(), Some("1-"));
+    assert_eq!(heading.options.as_deref(), Some("label={frm:main}"));
+    assert_eq!(heading.title.as_deref(), Some("A {title}"));
+    assert_eq!(heading.subtitle.as_deref(), Some("A subtitle"));
+    assert_eq!(heading.labels, ["frm:main", "frm:body"]);
+    let blocks = &snapshot.units[1].nested_blocks;
+    use tojihimo::NestedBlockKind::{Figure, Paragraph, Proof, Theorem};
+    assert_eq!(
+        blocks.iter().map(|block| block.kind).collect::<Vec<_>>(),
+        [Paragraph, Paragraph, Theorem, Proof, Figure, Paragraph]
+    );
+    assert_eq!(blocks[2].adjacent_proof, Some(3));
+    for label in ["frm:main", "frm:body"] {
+        let target = snapshot.resolve_label(label).unwrap();
+        assert_eq!(target.unit_index, 1);
+        assert!(target.block_path.is_empty());
+    }
+    assert_eq!(snapshot.resolve_label("thm:frame").unwrap().block_path, [2]);
+    assert_eq!(snapshot.resolve_label("fig:frame").unwrap().block_path, [4]);
+    assert_eq!(snapshot.resolve_label("frm:code").unwrap().unit_index, 3);
+    assert!(snapshot.resolve_label("fake").is_none());
+    assert!(snapshot.units[3].nested_blocks.is_empty());
+    assert_eq!(
+        snapshot.units[4].frame().unwrap().title.as_deref(),
+        Some("Last title")
+    );
+
+    let preview = tojihimo::tex::preview_tex(manuscript.root(), "preview");
+    assert_eq!(preview.cards[1].frame.as_ref(), Some(&heading));
+    assert_eq!(preview.cards[1].section_path.len(), 1);
+    assert_eq!(preview.cards[3].section_path.len(), 2);
+    assert!(
+        initialize_tex(manuscript.result()).unwrap().snapshot.units[1]
+            .id
+            .is_some()
+    );
+}
+
+#[test]
+fn latexdiff_roots_are_clean_and_included_diffs_are_skipped() {
+    let diff = r"\documentclass{article}
+%DIF PREAMBLE EXTENSION ADDED BY LATEXDIFF
+\begin{document}
+\begin{proof}Generated output with an unclosed proof.
+\end{document}";
+    let scan = Manuscript::new(&[("main.tex", diff)]).result();
+    assert!(scan.clean);
+    assert!(scan.is_skipped());
+    assert!(scan.snapshot.units.is_empty());
+    assert!(scan.snapshot.sources.is_empty());
+    assert!(scan.damaged_regions.is_empty());
+    assert_eq!(scan.diagnostics.len(), 1);
+    assert_eq!(scan.diagnostics[0].kind, DiagnosticKind::SkippedLatexdiff);
+    assert_eq!(scan.diagnostics[0].message, "latexdiff output, not scanned");
+    assert_eq!(scan.diagnostics[0].severity, Severity::Info);
+
+    let root = r"\documentclass{article}
+\begin{document}
+Local text.\input{diff} Continues here.
+
+\include{fragment}
+
+%DIF PREAMBLE in body text
+More local text.
+\end{document}";
+    let fragment = r"\providecommand {\DIFadd} [1] {#1}
+\begin{proof}Omitted.";
+    let scan = Manuscript::new(&[
+        ("main.tex", root),
+        ("diff.tex", diff),
+        ("fragment.tex", fragment),
+    ])
+    .result();
+    assert!(scan.clean, "{:?}", scan.diagnostics);
+    assert!(!scan.is_skipped());
+    assert_eq!(scan.snapshot.sources.len(), 1);
+    assert_eq!(scan.snapshot.units.len(), 2);
+    let skipped: Vec<_> = scan
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == DiagnosticKind::SkippedLatexdiff)
+        .collect();
+    assert_eq!(skipped.len(), 2);
+    assert!(skipped[0].path.ends_with("diff.tex"));
+    assert!(skipped[1].path.ends_with("fragment.tex"));
+    assert!(scan.damaged_regions.is_empty());
+}
+
+#[test]
+fn literal_table_environments_stay_structural_inside_a_float_and_at_top_level() {
+    let root = r"\documentclass{article}
+\usepackage{longtable,tabularx}
+\begin{document}
+\begin{table}
+\begin{tabularx}{\linewidth}{X}
+  A cell with $x$. \\
+\end{tabularx}
+\caption{A table}\label{tab:a}
+\end{table}
+
+\begin{longtable}{l}
+  A cell with $y$. \\
+\end{longtable}
+\end{document}";
+    let scan = Manuscript::new(&[("main.tex", root)]).result();
+    assert!(scan.clean, "{:?}", scan.diagnostics);
+    assert_eq!(scan.snapshot.units[0].kind, UnitKind::Figure);
+    assert_eq!(
+        scan.snapshot.units[0].figure_labels().collect::<Vec<_>>(),
+        ["tab:a"]
+    );
+    assert_eq!(scan.snapshot.units[1].kind, UnitKind::Paragraph);
+    assert!(!scan.diagnostics.iter().any(|diagnostic| {
+        diagnostic.message.contains("tabularx") || diagnostic.message.contains("longtable")
+    }));
+}

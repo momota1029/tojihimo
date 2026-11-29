@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde_json::json;
 
@@ -6,18 +7,33 @@ use crate::{NestedBlockKind, UnitKind};
 
 use super::{Environment, Parser};
 use crate::tex::{
-    ProofHints, ScannedNestedBlock, ScannedUnit, Severity, FIGURE_LABELS, PROOF_HINTS,
-    THEOREM_LABELS,
+    Frame, ProofHintRecord, ProofHints, ScannedNestedBlock, ScannedUnit, Severity, FIGURE_LABELS,
+    FRAME, PROOF_HINTS, THEOREM_LABELS,
 };
 
 pub(super) struct Block {
-    kind: UnitKind,
+    pub(super) kind: UnitKind,
     start: usize,
     pub(super) labels: Vec<String>,
     title: Option<String>,
-    ref_keys: Vec<String>,
+    pub(super) frame: Option<Frame>,
+    ref_groups: Vec<Vec<String>>,
     adjacent_theorem: Option<usize>,
-    children: Vec<FinishedBlock>,
+    children: Vec<Child>,
+}
+
+enum Child {
+    Environment(Box<FinishedBlock>),
+    Paragraph(Range<usize>),
+}
+
+impl Child {
+    fn start(&self) -> usize {
+        match self {
+            Self::Environment(child) => child.block.start,
+            Self::Paragraph(tokens) => tokens.start,
+        }
+    }
 }
 
 struct FinishedBlock {
@@ -29,12 +45,18 @@ struct FinishedBlock {
 
 impl Parser {
     pub(super) fn tracks_environment(&self, kind: UnitKind, opaque: bool) -> bool {
-        !opaque && (self.is_outer() || (!self.blocks.is_empty() && kind != UnitKind::Figure))
+        !opaque
+            && (self.is_outer()
+                || match kind {
+                    UnitKind::Theorem | UnitKind::Proof => !self.blocks.is_empty(),
+                    UnitKind::Figure => self.in_frame(),
+                    _ => false,
+                })
     }
 
     pub(super) fn begin_block(&mut self, kind: UnitKind, start: usize) {
         let nested = !self.blocks.is_empty();
-        if !nested {
+        if !nested || self.at_frame_block() {
             self.finish_paragraph();
         }
         let mut block = Block {
@@ -42,11 +64,12 @@ impl Parser {
             start,
             labels: Vec::new(),
             title: None,
-            ref_keys: Vec::new(),
+            frame: (kind == UnitKind::Frame).then(Frame::default),
+            ref_groups: Vec::new(),
             adjacent_theorem: self.adjacent_theorem.take(),
             children: Vec::new(),
         };
-        if kind != UnitKind::Figure {
+        if matches!(kind, UnitKind::Theorem | UnitKind::Proof) {
             if let Err(error) = self.read_block_title(&mut block, nested) {
                 self.issue(error, start..self.input.tokens.len());
             }
@@ -69,10 +92,14 @@ impl Parser {
                 );
             }
             if block.kind == UnitKind::Theorem || nested {
-                block.labels = self.title_keys(title.clone(), true)?;
+                block.labels = self
+                    .title_key_groups(title.clone(), true)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
             }
             if block.kind == UnitKind::Proof {
-                block.ref_keys = self.title_keys(title, false)?;
+                block.ref_groups = self.title_key_groups(title, false)?;
             }
         }
         Ok(())
@@ -85,6 +112,9 @@ impl Parser {
     }
 
     pub(super) fn finish_block(&mut self, env: Environment, end: usize, closed: bool) {
+        if self.at_frame_block() {
+            self.finish_paragraph();
+        }
         let block = self.blocks.pop().expect("closing a tracked environment");
         let finished = FinishedBlock {
             block,
@@ -93,7 +123,7 @@ impl Parser {
             closed,
         };
         if let Some(parent) = self.blocks.last_mut() {
-            parent.children.push(finished);
+            parent.children.push(Child::Environment(Box::new(finished)));
         } else {
             self.emit_block(finished, false);
         }
@@ -110,18 +140,44 @@ impl Parser {
         if closed {
             let mut nested_blocks = Vec::new();
             for child in children {
-                self.append_nested(child, &mut nested_blocks);
+                self.append_child(child, &mut nested_blocks);
             }
             self.emit_unit(block, end, true, promoted, nested_blocks);
         } else {
             // An opener without a matching close cannot establish the nesting.
             // Recover a later tracked environment as the start of its own unit.
-            let end = children.first().map_or(end, |child| child.block.start);
+            let end = children.first().map_or(end, Child::start);
             self.report_unclosed_block(&env, end, promoted);
             self.emit_unit(block, end, false, promoted, Vec::new());
             for child in children {
-                self.emit_block(child, true);
+                match child {
+                    Child::Environment(child) => self.emit_block(*child, true),
+                    Child::Paragraph(tokens) => self.emit_paragraph(tokens),
+                }
             }
+        }
+    }
+
+    pub(super) fn finish_frame_paragraph(&mut self, tokens: Range<usize>) {
+        self.blocks
+            .last_mut()
+            .unwrap()
+            .children
+            .push(Child::Paragraph(tokens));
+    }
+
+    fn append_child(&mut self, child: Child, siblings: &mut Vec<ScannedNestedBlock>) {
+        match child {
+            Child::Environment(child) => self.append_nested(*child, siblings),
+            Child::Paragraph(tokens) => siblings.push(ScannedNestedBlock {
+                kind: NestedBlockKind::Paragraph,
+                environment: "paragraph".into(),
+                title: None,
+                labels: Vec::new(),
+                tokens,
+                children: Vec::new(),
+                adjacent_proof: None,
+            }),
         }
     }
 
@@ -133,13 +189,10 @@ impl Parser {
             closed,
         } = finished;
         if !closed {
-            let affected = block
-                .children
-                .first()
-                .map_or(end, |child| child.block.start);
+            let affected = block.children.first().map_or(end, Child::start);
             self.report_unclosed_block(&env, affected, true);
             for child in block.children {
-                self.append_nested(child, siblings);
+                self.append_child(child, siblings);
             }
             return;
         }
@@ -147,7 +200,8 @@ impl Parser {
         let kind = match block.kind {
             UnitKind::Theorem => NestedBlockKind::Theorem,
             UnitKind::Proof => NestedBlockKind::Proof,
-            _ => unreachable!("only theorem-like environments and proofs can be nested"),
+            UnitKind::Figure => NestedBlockKind::Figure,
+            _ => unreachable!("only tracked inner environments can be nested"),
         };
         let index = siblings.len();
         if kind == NestedBlockKind::Proof {
@@ -160,7 +214,7 @@ impl Parser {
         }
         let mut children = Vec::new();
         for child in block.children {
-            self.append_nested(child, &mut children);
+            self.append_child(child, &mut children);
         }
         siblings.push(ScannedNestedBlock {
             environment: env.name,
@@ -213,14 +267,27 @@ impl Parser {
             UnitKind::Proof => {
                 annotations.insert(
                     PROOF_HINTS.into(),
-                    json!(ProofHints {
-                        ref_keys: block.ref_keys,
-                        adjacent_theorem,
+                    json!(ProofHintRecord {
+                        lists: block
+                            .ref_groups
+                            .iter()
+                            .filter(|keys| keys.len() > 1)
+                            .cloned()
+                            .collect(),
+                        hints: ProofHints {
+                            ref_keys: block.ref_groups.into_iter().flatten().collect(),
+                            adjacent_theorem,
+                        },
                     }),
                 );
             }
             UnitKind::Figure => {
                 annotations.insert(FIGURE_LABELS.into(), json!(block.labels));
+            }
+            UnitKind::Frame => {
+                let mut frame = block.frame.expect("frame metadata");
+                frame.labels.extend(block.labels);
+                annotations.insert(FRAME.into(), json!(frame));
             }
             UnitKind::Paragraph | UnitKind::Heading => {
                 unreachable!("paragraphs and headings do not have a block")

@@ -23,7 +23,22 @@ use self::input::{Input, Token};
 const PROOF_HINTS: &str = "tojihimo.tex.proof_hints";
 const THEOREM_LABELS: &str = "tojihimo.tex.theorem_labels";
 const FIGURE_LABELS: &str = "tojihimo.tex.figure_labels";
+const FRAME: &str = "tojihimo.tex.frame";
 const DAMAGE: &str = "tojihimo.tex.damage";
+
+/// Literal metadata for a Beamer frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    /// Exact contents of the overlay, excluding the angle brackets.
+    pub overlay: Option<String>,
+    /// Exact contents of the options, excluding the square brackets.
+    pub options: Option<String>,
+    /// Exact contents of the title and subtitle groups.
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    /// Literal labels owned by the frame itself.
+    pub labels: Vec<String>,
+}
 
 /// Syntactic evidence from a proof occurrence in a scanned snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +49,28 @@ pub struct ProofHints {
     pub adjacent_theorem: Option<usize>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ProofHintRecord {
+    #[serde(flatten)]
+    hints: ProofHints,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lists: Vec<Vec<String>>,
+}
+
 impl Unit {
+    /// Return the recorded metadata of a scanned Beamer frame.
+    pub fn frame(&self) -> Option<Frame> {
+        serde_json::from_value(self.annotations.get(FRAME)?.clone()).ok()
+    }
+
+    pub(crate) fn frame_labels(&self) -> impl Iterator<Item = &str> {
+        literal_labels(
+            self.annotations
+                .get(FRAME)
+                .and_then(|frame| frame.get("labels")),
+        )
+    }
+
     /// Return the recorded TeX hints for this proof occurrence, if available.
     pub fn proof_hints(&self) -> Option<ProofHints> {
         serde_json::from_value(self.annotations.get(PROOF_HINTS)?.clone()).ok()
@@ -61,13 +97,16 @@ impl Unit {
     }
 
     fn tex_labels(&self, annotation: &str) -> impl Iterator<Item = &str> {
-        self.annotations
-            .get(annotation)
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
+        literal_labels(self.annotations.get(annotation))
     }
+}
+
+fn literal_labels(value: Option<&serde_json::Value>) -> impl Iterator<Item = &str> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
 }
 
 /// TeX and its recoverable scan diagnostics for a particular source version.
@@ -80,6 +119,15 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
+    /// Whether the root was skipped as generated latexdiff output.
+    pub fn is_skipped(&self) -> bool {
+        self.snapshot.sources.is_empty()
+            && self
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == DiagnosticKind::SkippedLatexdiff)
+    }
+
     /// Resolve literal proof-title references by unit index in the expanded document.
     /// The returned vector has one entry per unit in the snapshot.
     pub fn proof_relations(&self) -> Vec<Option<ScannedProofRelation>> {
@@ -99,7 +147,14 @@ impl ScanResult {
                 if unit.kind != UnitKind::Proof {
                     return None;
                 }
-                let hints = unit.proof_hints()?;
+                let ProofHintRecord { hints, lists } =
+                    serde_json::from_value(unit.annotations.get(PROOF_HINTS)?.clone()).ok()?;
+                let ambiguous_list = lists.iter().any(|keys| {
+                    let mut matches = keys.iter().filter(|key| labels.contains_key(key.as_str()));
+                    matches
+                        .next()
+                        .is_some_and(|first| matches.any(|key| key != first))
+                });
                 let mut first_match = None;
                 let mut duplicate_label = false;
                 let mut candidates = BTreeSet::new();
@@ -114,7 +169,7 @@ impl ScanResult {
                 if let (Some(label), Some((theorem, path)), false) = (
                     first_match,
                     candidates.first().filter(|_| candidates.len() == 1),
-                    duplicate_label,
+                    duplicate_label || ambiguous_list,
                 ) {
                     if !unit.is_damaged() && !self.snapshot.units[*theorem].is_damaged() {
                         return Some(if path.is_empty() {
@@ -210,7 +265,10 @@ impl ScanDiagnostics {
 }
 
 pub(crate) fn is_scan_annotation(key: &str) -> bool {
-    matches!(key, PROOF_HINTS | THEOREM_LABELS | FIGURE_LABELS | DAMAGE)
+    matches!(
+        key,
+        PROOF_HINTS | THEOREM_LABELS | FIGURE_LABELS | FRAME | DAMAGE
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +299,7 @@ pub enum DiagnosticKind {
     InputCycle,
     Incomplete,
     Unsupported,
+    SkippedLatexdiff,
     Limit,
 }
 
@@ -304,6 +363,7 @@ pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResul
         }
         Err(diagnostic) => {
             initial.push(diagnostic);
+            let clean = diagnostics_are_clean(&initial);
             ScanResult {
                 snapshot: Snapshot {
                     version,
@@ -315,7 +375,7 @@ pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResul
                 },
                 diagnostics: initial,
                 damaged_regions: Vec::new(),
-                clean: false,
+                clean,
             }
         }
     }

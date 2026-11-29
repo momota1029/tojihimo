@@ -12,14 +12,16 @@ pub(crate) const MAX_ENVIRONMENTS: usize = 128;
 pub enum NestedBlockKind {
     Theorem,
     Proof,
+    Paragraph,
+    Figure,
 }
 
-/// A closed theorem-like environment or proof within a tracked unit.
+/// A source block within a tracked unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NestedBlock {
     pub environment: String,
     pub kind: NestedBlockKind,
-    /// Exact contents of the optional title argument, excluding the brackets.
+    /// Exact contents of an optional theorem or proof title, excluding the brackets.
     pub title: Option<String>,
     /// Literal label declarations owned directly by this block, including repeats.
     pub labels: Vec<String>,
@@ -74,6 +76,8 @@ impl Unit {
                 let kind = match block.kind {
                     NestedBlockKind::Theorem => UnitKind::Theorem,
                     NestedBlockKind::Proof => UnitKind::Proof,
+                    NestedBlockKind::Paragraph => UnitKind::Paragraph,
+                    NestedBlockKind::Figure => UnitKind::Figure,
                 };
                 for label in &block.labels {
                     visit(label, kind, path);
@@ -89,6 +93,9 @@ impl Unit {
                 .for_each(|key| visit(key, self.kind, &[])),
             UnitKind::Figure => self
                 .figure_labels()
+                .for_each(|key| visit(key, self.kind, &[])),
+            UnitKind::Frame => self
+                .frame_labels()
                 .for_each(|key| visit(key, self.kind, &[])),
             UnitKind::Heading => self
                 .heading
@@ -162,6 +169,10 @@ fn validate_siblings(
             return false;
         };
         if depth >= MAX_ENVIRONMENTS
+            || (matches!(
+                block.kind,
+                NestedBlockKind::Paragraph | NestedBlockKind::Figure
+            ) && unit.kind != UnitKind::Frame)
             || bounds.start <= parent.start
             || bounds.end >= parent.end
             || previous.is_some_and(|(end, links_to_proof)| {
@@ -208,6 +219,16 @@ fn block_bounds(
             .chars()
             .all(|ch| ch.is_alphanumeric() || "-*@:_".contains(ch))
         || (block.kind == NestedBlockKind::Proof) != (block.environment == "proof")
+        || (block.kind == NestedBlockKind::Paragraph
+            && (block.environment != "paragraph"
+                || block.title.is_some()
+                || !block.labels.is_empty()
+                || !block.children.is_empty()))
+        || (block.kind == NestedBlockKind::Figure
+            && !matches!(
+                block.environment.as_str(),
+                "figure" | "figure*" | "table" | "table*"
+            ))
         || block.labels.iter().any(|key| {
             key.is_empty()
                 || key

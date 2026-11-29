@@ -861,3 +861,36 @@ fn cli_outline_prints_the_section_tree_counts_and_optional_unit_ids() {
         serde_json::json!([{"id": "p-000000000002", "level": "section", "title": "Main"}])
     );
 }
+
+#[test]
+fn cli_refuses_to_publish_a_latexdiff_root() {
+    let workspace = Workspace::new();
+    let root = workspace.path("main.tex");
+    fs::write(&root, "Original paragraph.").unwrap();
+    assert_success(workspace.run(&["init", "main.tex", "v1", "map.json"]));
+    let map = workspace.path("map.json");
+    let original = fs::read(&map).unwrap();
+    fs::write(
+        root,
+        "\\documentclass{article}\n%DIF PREAMBLE\n\\begin{document}A diff.\\end{document}",
+    )
+    .unwrap();
+    let report = assert_success(workspace.run(&["preview", "main.tex", "v2"]));
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["clean"], true);
+    assert_eq!(report["cards"], serde_json::json!([]));
+    assert_eq!(report["diagnostics"][0]["kind"], "skipped_latexdiff");
+
+    for args in [
+        &["init", "main.tex", "v2", "map.json"][..],
+        &["update", "main.tex", "v2", "map.json", "map.json"][..],
+        &[
+            "update", "--strict", "main.tex", "v2", "map.json", "map.json",
+        ][..],
+    ] {
+        let output = workspace.run(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("latexdiff output, not scanned"));
+        assert_eq!(fs::read(&map).unwrap(), original);
+    }
+}

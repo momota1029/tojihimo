@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tojihimo::publication::{publish_confirmed, publish_map, PublishedPair};
 use tojihimo::reconciliation::{initialize_tex, reconcile_tex};
-use tojihimo::tex::{preview_tex, scan_tex, DiagnosticKind, TexDiagnostic};
+use tojihimo::tex::{preview_tex, scan_tex, DiagnosticKind, ScanResult, TexDiagnostic};
 use tojihimo::{ByteRange, LookupOrder, SectionEntry, Snapshot, SourceMap};
 
 const USAGE: &str = "Usage:
@@ -46,7 +46,7 @@ fn run(args: &[OsString]) -> CliResult<()> {
         }
         (Some("init"), [root, version, output]) => {
             let root = Path::new(root);
-            let map = initialize_tex(scan_tex(root, utf8(version)?))?;
+            let map = initialize_tex(scan_manuscript(root, utf8(version)?)?)?;
             publish(&map, root, None, Path::new(output), true)
         }
         (Some("update"), args) => {
@@ -63,8 +63,9 @@ fn run(args: &[OsString]) -> CliResult<()> {
             }
             let root = Path::new(root);
             let prior_path = Path::new(prior);
+            let scan = scan_manuscript(root, version)?;
             let prior = read_map(prior_path)?;
-            let map = reconcile_tex(&prior, scan_tex(root, version))?;
+            let map = reconcile_tex(&prior, scan)?;
             publish(&map, root, Some(prior_path), Path::new(output), strict)
         }
         (Some("preview"), [root, version]) => print_json(&preview_tex(root, utf8(version)?)),
@@ -86,6 +87,14 @@ fn run(args: &[OsString]) -> CliResult<()> {
         (Some("outline"), [flag, map]) if flag == "--units" => outline(Path::new(map), true),
         _ => Err(USAGE.into()),
     }
+}
+
+fn scan_manuscript(root: &Path, version: &str) -> CliResult<ScanResult> {
+    let scan = scan_tex(root, version);
+    if scan.is_skipped() {
+        return Err(format!("{}: latexdiff output, not scanned", root.display()).into());
+    }
+    Ok(scan)
 }
 
 fn outline(path: &Path, show_units: bool) -> CliResult<()> {

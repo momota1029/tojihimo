@@ -26,7 +26,7 @@ impl Snapshot {
                         }
                     }
                 }
-                UnitKind::Paragraph | UnitKind::Figure | UnitKind::Heading => {}
+                UnitKind::Paragraph | UnitKind::Figure | UnitKind::Heading | UnitKind::Frame => {}
             }
         }
 

@@ -21,23 +21,33 @@ impl Parser {
         self.separated = true;
         if !self.groups.is_empty() && !self.input.can_close_groups(self.groups.len()) {
             self.recover_groups(0, end);
-            self.recover_math(end);
+            while !self.math.is_empty() {
+                self.recover_math(end);
+            }
         }
-        if self.is_outer() {
+        if self.is_outer() || self.at_frame_scope() {
             self.finish_paragraph();
         }
     }
 
     pub(super) fn recover_groups(&mut self, depth: usize, end: usize) {
-        if let Some(&(open, start)) = self.groups.get(depth) {
+        if let Some(group) = self.groups.get(depth) {
+            let issue = self.incomplete(group.open, "unclosed brace group");
+            let affected = group.start..end;
+            while self
+                .math
+                .last()
+                .is_some_and(|math| math.group_depth > depth)
+            {
+                self.recover_math(end);
+            }
             self.groups.truncate(depth);
-            let issue = self.incomplete(open, "unclosed brace group");
-            self.issue(issue, start..end);
+            self.issue(issue, affected);
         }
     }
 
     pub(super) fn recover_math(&mut self, end: usize) {
-        if let Some(math) = self.math.take() {
+        if let Some(math) = self.math.pop() {
             let issue = self.incomplete(
                 math.open,
                 format!("unclosed math, expected {}", math.closing),
@@ -47,8 +57,10 @@ impl Parser {
     }
 
     pub(super) fn recover_structure(&mut self, end: usize, keep: usize) {
-        self.recover_math(end);
         self.recover_groups(0, end);
+        while !self.math.is_empty() {
+            self.recover_math(end);
+        }
         self.recover_environments(end, keep);
     }
 

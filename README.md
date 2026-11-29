@@ -219,14 +219,28 @@ manuscript.
   unit in another file, including inside TikZ. `\include` is an outer-level
   boundary and may contain `\input`. Nested `\include` is kept opaque.
   Successful input commands are omitted from the expanded traversal.
-  Every visited file's original text remains in `sources`.
+  Scanned files keep their original text in `sources`. A generated latexdiff
+  file with a preamble marker such as `%DIF PREAMBLE` or
+  `\providecommand{\DIFadd}` is skipped with the informational diagnostic
+  “latexdiff output, not scanned”. A skipped root gives a clean, empty
+  preview and `ScanResult::is_skipped()` returns true. CLI `init` and
+  `update` refuse to publish for that root. An input or included diff is
+  skipped in place while the containing manuscript continues to scan.
 - Units in the document body (or a body-only fragment) are paragraphs,
-  theorem-like environments, proofs, figures, and headings. Fragments preserve exact
-  source bytes, including line endings. Paragraphs end at blank lines,
-  outer-level `\par`, headings, and unit boundaries. Comments, brace groups,
+  theorem-like environments, proofs, figures, headings, and Beamer frames.
+  Fragments preserve exact source bytes, including line endings. Paragraphs
+  end at blank lines, outer-level `\par`, headings, and unit boundaries.
+  Comments, brace groups,
   inline math (`$...$` and `\(...\)`), display math (`$$...$$`, `\[...\]`,
   and environments such as `equation`, `align`, `gather`, `multline`, and
-  `eqnarray`), and list environments shield internal blank lines.
+  `eqnarray`), list environments, and tables such as `tabularx` and
+  `longtable` shield internal blank lines.
+  Known text-mode commands such as `\text`, `\textrm`, `\emph`, `\mbox`,
+  `\hbox`, `\vbox`, `\vtop`, `\intertext`, `\shortintertext`, and `\tag`
+  track math delimiters separately inside their braced text arguments.
+  The closing brace restores the enclosing delimiter state. An unmatched
+  delimiter in that argument is reported locally. Unknown commands inherit
+  the surrounding delimiter state.
 - Display math has no unit kind of its own. It belongs to a `paragraph` unit.
   Without a blank line before it, a display joins the preceding prose. Without
   a blank line after it, following prose joins the same paragraph. A display
@@ -247,6 +261,8 @@ manuscript.
   span `\input` files. A theorem-like inner block records an adjacency
   link to the next sibling if that sibling is a proof and only whitespace or
   comments intervene in the expanded text.
+  Within a tracked environment, `\paragraph` and `\subparagraph` and
+  their titles stay in the enclosing source range as inline text.
 - Outer-level `figure`, `figure*`, `table`, and `table*` each form a
   `figure` unit. The serialized `figure` kind is an additive value in format
   version 2. A `tikzpicture` or `tikzcd` inside a float, paragraph, or math
@@ -256,6 +272,16 @@ manuscript.
   includes the wrapper in its range. TikZ code is opaque and internal blank
   lines stay within the diagram. The scanner reads literal `\input` and `\label` in
   diagrams outside skipped conditional branches and macro definitions.
+- An outer `\begin{frame}...\end{frame}` forms one `frame` unit, an
+  additive kind in version 2. The scanner reads optional `<overlay>` and
+  `[options]` and the literal `{title}{subtitle}` groups or direct
+  `\frametitle` and `\framesubtitle` commands. Frame labels come from
+  `[label=...]` and direct `\label` declarations. Paragraphs, theorem-like
+  environments, proofs, and figures appear as nested blocks within the
+  frame. A fragile frame keeps its body opaque and exposes only metadata
+  parsed in its opening arguments. `\againframe` is opaque. Document-level
+  section commands still organize the section tree. The `\frame{...}`
+  command remains ordinary typesetting content.
 - Outer-level `\part` through `\subparagraph` each form a `heading` unit, including
   starred forms. The heading owns the exact optional short title, required
   title, and any immediately following literal `\label` declarations.
@@ -282,8 +308,10 @@ is skipped. Unclosed braces can recover at the next paragraph boundary.
 A heading with an unclosed argument remains visible as a damaged unit, with
 an absent title if the required argument could not be read. A later line-start
 heading, `\appendix`, `\par`, or `\end` can also bound the damage.
-An unclosed tracked environment can end at a blank-line-separated heading,
-the end of the document, or EOF. A later theorem or proof can also become
+An unclosed tracked environment can end at a blank-line-separated heading
+from `\part` through `\subsubsection` outside a frame, the end of the
+document, or EOF.
+A later theorem or proof can also become
 its own unit when an earlier outer environment never closes. If the outer
 environment closes but an inner environment remains open, the scanner warns
 at the inner opener and marks the containing unit as damaged.
@@ -313,11 +341,12 @@ annotations. Nested blocks record their own labels. For a literal
 index, its ID when assigned, and the child-index path to the block. An
 empty path addresses a label on the unit itself. `Snapshot::label_targets`
 returns all recorded declarations, including duplicates.
-`Unit::proof_hints` returns the ordered keys from `\ref`, `\ref*`,
-`\cref`, and `\cref*` in a proof's optional title (`\cref` accepts a
-comma-separated list). `\Cref`, `\eqref`, `\autoref`, and references in the
-proof body are outside proof-link extraction. The hints also record the index
-of the preceding theorem when only whitespace or comments intervene in the
+`Unit::proof_hints` returns the ordered keys from `\ref`, `\cref`, `\Cref`,
+`\autoref`, `\nameref`, `\labelcref`, `\cpageref`, and `\Cpageref` in a
+proof's optional title. These commands accept a trailing star in the
+scanner, and the cleveref commands accept comma-separated keys.
+The hints also record the index of the preceding theorem when only
+whitespace or comments intervene in the
 expanded source. An `\include` boundary breaks adjacency. The scanner preserves
 these records in the `tojihimo.tex.proof_hints` annotation.
 
@@ -325,7 +354,9 @@ these records in the `tojihimo.tex.proof_hints` annotation.
 labels throughout the expanded document, including nested theorem-like
 blocks, later units, and other files. A reference resolves when all matching
 keys name the same theorem or inner block, each matching label was declared
-once, and neither containing unit is damaged. The first matching key is
+once, and neither containing unit is damaged. In a comma-separated reference,
+at most one distinct key may match a theorem label, including when two keys
+are aliases for the same theorem. The first matching key is
 recorded as the basis. Keys absent from the theorem index remain in the
 proof hints. A repeated input contributes each label declaration again,
 even when declarations share a physical source range or belong to one block.
@@ -349,7 +380,7 @@ Source paths are unique, nonempty, case-sensitive identifiers.
   Empty ranges are allowed. A repeated input can contribute the same
   physical range at multiple traversal positions. Traversal entries can
   also record material outside tracked units.
-- `units` lists paragraphs, theorems, proofs, figures, and headings in order of their
+- `units` lists paragraphs, theorems, proofs, figures, headings, and frames in order of their
   first traversal occurrence. Each unit's `spans` are strictly increasing,
   zero-based indices into `traversal`. A span occurrence belongs to at
   most one unit. A unit can span files and can contain repeated occurrences
@@ -422,13 +453,14 @@ stored paths agree with the heading levels, markers, and traversal order.
 
 ### Nested blocks
 
-A theorem, proof, or figure unit can carry the optional version 2
+A theorem, proof, figure, or frame unit can carry the optional version 2
 `nested_blocks` field. Each node has an `environment` name, a `kind`
-(`theorem` or `proof`), an optional `title` containing the exact text
+(`theorem` or `proof`, with `figure` and `paragraph` also supported in
+frames), an optional `title` containing the exact text
 inside the title brackets, and its directly owned `labels` in declaration
 order. Repeated labels are retained. A node's `fragments` cover the full
-block from its opening command through its closing command in expanded
-order. Each fragment gives a `source_path`, a half-open UTF-8 byte
+environment from its opening command through its closing command, or the
+content range for a paragraph, in expanded order. Each fragment gives a `source_path`, a half-open UTF-8 byte
 `range`, and a zero-based `span_index` into the containing unit's
 `spans`. This index distinguishes repeated occurrences of the same bytes.
 
@@ -443,6 +475,11 @@ following proof by its index in the same sibling list. Validation checks
 depth, fragment boundaries and order, child containment, sibling overlap,
 and adjacency. The outer unit's existing content hash covers the nested
 text. Reconciliation carries the newly scanned tree into each new snapshot.
+
+`Unit::frame()` returns the exact frame arguments and its directly owned
+labels from the `tojihimo.tex.frame` annotation. Preview and lookup
+include this metadata as `frame`. Label lookup returns the frame as owner
+and a block path when a label is inside a nested environment.
 
 ### Proofs
 
@@ -653,7 +690,7 @@ updates.
 ### Compatibility
 
 Any `format_version` other than 2, including version 1, is rejected. Damage
-ranges, pending identity records, `tex_scan`, the `figure` and `heading` unit
+ranges, pending identity records, `tex_scan`, the `figure`, `heading`, and `frame` unit
 kinds, and section paths and appendix markers are part of version 2. Earlier
 version 2 artifacts still deserialize, with empty section paths and no heading
 units. Updating them from TeX adds heading identities. An older

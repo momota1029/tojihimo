@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use crate::tex::Frame;
 use crate::{
     ByteRange, Heading, NestedBlock, PermanentId, SectionPathEntry, Snapshot, SourceSpan, UnitKind,
 };
@@ -31,6 +32,8 @@ pub struct LookupMatch<'a> {
     pub section_path: Vec<SectionPathEntry<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<&'a Heading>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Frame>,
 }
 
 impl Snapshot {
@@ -74,6 +77,7 @@ impl Snapshot {
                         nested_blocks: &unit.nested_blocks,
                         section_path: self.describe_section_path(&section_paths[unit_index]),
                         heading: unit.heading.as_ref(),
+                        frame: unit.frame(),
                     });
                 }
             }

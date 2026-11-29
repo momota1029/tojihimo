@@ -1,5 +1,6 @@
 mod blocks;
 mod diagrams;
+mod frames;
 mod opaque;
 mod recovery;
 
@@ -43,6 +44,12 @@ struct Math {
     environment_depth: usize,
 }
 
+struct Group {
+    open: Token,
+    start: usize,
+    text_depth: usize,
+}
+
 struct Parser {
     input: Input,
     units: Vec<ScannedUnit>,
@@ -53,8 +60,8 @@ struct Parser {
     blocks: Vec<Block>,
     diagram: Option<StandaloneDiagram>,
     environments: Vec<Environment>,
-    groups: Vec<(Token, usize)>,
-    math: Option<Math>,
+    groups: Vec<Group>,
+    math: Vec<Math>,
     theorem_names: HashSet<String>,
     conditionals: HashSet<String>,
     document_class: Option<(Token, usize)>,
@@ -76,7 +83,7 @@ pub(super) fn parse(input: Input) -> (Input, Vec<ScannedUnit>, Vec<usize>, Vec<I
         diagram: None,
         environments: Vec::new(),
         groups: Vec::new(),
-        math: None,
+        math: Vec::new(),
         theorem_names: THEOREM_NAMES.iter().map(|name| (*name).into()).collect(),
         conditionals: HashSet::new(),
         document_class: None,
@@ -156,21 +163,30 @@ impl Parser {
             Kind::LineEnd { blank: true } => self.blank_line(start),
             kind if kind.is_trivia() => {}
             Kind::OpenBrace => {
-                self.groups.push((token, start));
+                self.groups.push(Group {
+                    open: token,
+                    start,
+                    text_depth: self.text_depth(),
+                });
                 self.body(start);
             }
             Kind::CloseBrace => {
-                if self.groups.is_empty()
-                    || self
-                        .math
-                        .as_ref()
-                        .is_some_and(|math| math.group_depth == self.groups.len())
+                let depth = self.groups.len();
+                let text_group = self.text_depth() == depth;
+                if depth == 0
+                    || (!text_group
+                        && self
+                            .active_math()
+                            .is_some_and(|math| math.group_depth == depth))
                     || self
                         .environments
                         .last()
                         .is_some_and(|env| env.group_depth == self.groups.len())
                 {
                     return Err(self.incomplete(token, "unmatched closing brace"));
+                }
+                if text_group && self.active_math().is_some() {
+                    self.recover_math(start);
                 }
                 self.groups.pop();
                 self.body(start);
@@ -231,6 +247,10 @@ impl Parser {
                 Ok(())
             }
             "\\label" => self.label(token, start),
+            "\\frametitle" | "\\framesubtitle" if self.at_frame_scope() => {
+                self.frame_title_command(token, name == "\\framesubtitle")
+            }
+            "\\againframe" => self.again_frame(token, start),
             "\\url" | "\\href" | "\\nolinkurl" => {
                 self.input.skip_url(token)?;
                 self.body(start);
@@ -250,6 +270,10 @@ impl Parser {
                 if paragraph_break && !self.groups.is_empty() {
                     self.blank_line(start);
                 }
+                if paragraph_break && self.at_frame_scope() {
+                    self.finish_paragraph();
+                    return Ok(());
+                }
                 if self.is_outer() {
                     self.boundary();
                     if appendix {
@@ -264,6 +288,11 @@ impl Parser {
             "\\[" => self.math_delimiter(token, start, "\\[", Some("\\]")),
             "\\)" => self.math_delimiter(token, start, "\\)", None),
             "\\]" => self.math_delimiter(token, start, "\\]", None),
+            "\\tag" => {
+                self.take_star()?;
+                self.text_argument(start)
+            }
+            name if is_text_command(name) => self.text_argument(start),
             _ => self.opaque_command(token, start),
         }
     }
@@ -274,6 +303,21 @@ impl Parser {
         start: usize,
         level: HeadingLevel,
     ) -> Result<(), TexDiagnostic> {
+        let mut heading = Heading {
+            level,
+            starred: false,
+            short_title: None,
+            title: None,
+            labels: Vec::new(),
+        };
+        if self.in_frame()
+            || (!self.blocks.is_empty()
+                && matches!(level, HeadingLevel::Paragraph | HeadingLevel::Subparagraph))
+        {
+            let result = self.heading_arguments(token, &mut heading);
+            self.body(start);
+            return result;
+        }
         if self.separated {
             self.recover_structure(start, self.document_depth());
         }
@@ -282,13 +326,6 @@ impl Parser {
             return Err(self.unsupported(token, "section heading inside a group or environment"));
         }
         self.boundary();
-        let mut heading = Heading {
-            level,
-            starred: false,
-            short_title: None,
-            title: None,
-            labels: Vec::new(),
-        };
         let result = self.heading_arguments(token, &mut heading);
         self.units.push(ScannedUnit {
             kind: UnitKind::Heading,
@@ -349,6 +386,9 @@ impl Parser {
         let mut keys = keys?;
         if let Some(block) = self.blocks.last_mut() {
             block.labels.append(&mut keys);
+            if self.at_frame_block() && self.paragraph.is_some() {
+                self.body(start);
+            }
         } else if self.paragraph.is_some() {
             if let Some(diagram) = self
                 .diagram
@@ -371,7 +411,7 @@ impl Parser {
         include: bool,
     ) -> Result<(), TexDiagnostic> {
         let name = self.input_name(site, include)?;
-        if !self.in_tikz() && (!self.groups.is_empty() || self.math.is_some()) {
+        if !self.in_tikz() && (!self.groups.is_empty() || !self.math.is_empty()) {
             self.body(start);
             return Err(self.unsupported(site, "input inside a brace group or math delimiter"));
         }
@@ -379,7 +419,9 @@ impl Parser {
             self.require_outer(site, "\\include inside an environment or group")?;
             self.boundary();
         }
-        self.input.expand(site, &name, include)?;
+        if let Some(skipped) = self.input.expand(site, &name, include)? {
+            self.issue(skipped, start..start);
+        }
         self.input.tokens.truncate(start);
         Ok(())
     }
@@ -498,8 +540,12 @@ impl Parser {
 
         let kind = self.block_kind(&name);
         let enclosed_in_opaque = self.environments.last().is_some_and(|env| env.opaque);
-        let unknown = name != "document" && kind.is_none() && !is_structural_environment(&name);
+        let unknown = name != "document"
+            && kind.is_none()
+            && !is_structural_environment(&name)
+            && !(self.in_frame() && frames::is_frame_content_environment(&name));
         let opaque = unknown || enclosed_in_opaque;
+        let tracked = kind.filter(|&kind| self.tracks_environment(kind, opaque));
         if name == "document" && !enclosed_in_opaque {
             self.require_outer(site, "document environment inside another structure")?;
             if self.document_started {
@@ -511,7 +557,7 @@ impl Parser {
             self.units.clear();
             self.appendix_markers.clear();
             self.adjacent_theorem = None;
-        } else if let Some(kind) = kind.filter(|&kind| self.tracks_environment(kind, opaque)) {
+        } else if let Some(kind) = tracked {
             self.begin_block(kind, start);
         } else {
             self.start_diagram(start, &name);
@@ -531,12 +577,16 @@ impl Parser {
             content_start: self.input.tokens.len(),
             opaque,
         });
+        if tracked == Some(UnitKind::Frame) {
+            self.frame_header(site)?;
+        }
         Ok(())
     }
 
     fn block_kind(&self, name: &str) -> Option<UnitKind> {
         match name {
             "proof" => Some(UnitKind::Proof),
+            "frame" => Some(UnitKind::Frame),
             "figure" | "figure*" | "table" | "table*" => Some(UnitKind::Figure),
             _ if self.theorem_names.contains(name) => Some(UnitKind::Theorem),
             _ => None,
@@ -561,9 +611,9 @@ impl Parser {
                 },
             );
         };
-        if self
+        while self
             .math
-            .as_ref()
+            .last()
             .is_some_and(|math| math.environment_depth > index)
         {
             self.recover_math(start);
@@ -612,7 +662,7 @@ impl Parser {
     }
 
     fn dollar(&mut self, token: Token, start: usize) -> Result<(), TexDiagnostic> {
-        let inline = self.math.as_ref().is_some_and(|math| math.closing == "$");
+        let inline = self.active_math().is_some_and(|math| math.closing == "$");
         let pair = !inline
             && self
                 .input
@@ -633,7 +683,7 @@ impl Parser {
         delimiter: &str,
         closing: Option<&'static str>,
     ) -> Result<(), TexDiagnostic> {
-        if let Some(math) = &self.math {
+        if let Some(math) = self.active_math() {
             if delimiter != math.closing
                 || math.group_depth != self.groups.len()
                 || math.environment_depth != self.environments.len()
@@ -642,9 +692,9 @@ impl Parser {
                     self.incomplete(token, format!("expected math delimiter {}", math.closing))
                 );
             }
-            self.math = None;
+            self.math.pop();
         } else if let Some(closing) = closing {
-            self.math = Some(Math {
+            self.math.push(Math {
                 closing,
                 open: token,
                 start,
@@ -653,6 +703,35 @@ impl Parser {
             });
         } else {
             return Err(self.incomplete(token, format!("unmatched math delimiter {delimiter}")));
+        }
+        self.body(start);
+        Ok(())
+    }
+
+    fn text_depth(&self) -> usize {
+        self.groups.last().map_or(0, |group| group.text_depth)
+    }
+
+    fn active_math(&self) -> Option<&Math> {
+        self.math
+            .last()
+            .filter(|math| math.group_depth >= self.text_depth())
+    }
+
+    fn text_argument(&mut self, start: usize) -> Result<(), TexDiagnostic> {
+        self.skip_trivia()?;
+        if let Some(open) = self
+            .input
+            .peek()
+            .filter(|token| token.kind == Kind::OpenBrace)
+        {
+            let group_start = self.input.tokens.len();
+            self.input.bump()?;
+            self.groups.push(Group {
+                open,
+                start: group_start,
+                text_depth: self.groups.len() + 1,
+            });
         }
         self.body(start);
         Ok(())
@@ -747,8 +826,12 @@ impl Parser {
         Err(self.incomplete(open, "unclosed argument"))
     }
 
-    fn title_keys(&self, title: Range<usize>, labels: bool) -> Result<Vec<String>, TexDiagnostic> {
-        let mut keys = Vec::new();
+    fn title_key_groups(
+        &self,
+        title: Range<usize>,
+        labels: bool,
+    ) -> Result<Vec<Vec<String>>, TexDiagnostic> {
+        let mut groups = Vec::new();
         let mut title = self.input.tokens[title].iter().copied().peekable();
         while let Some(token) = title.next() {
             if token.kind != Kind::Command {
@@ -756,8 +839,8 @@ impl Parser {
             }
             let command = self.input.text(token);
             let multiple = match (labels, command) {
-                (true, "\\label") | (false, "\\ref") => false,
-                (false, "\\cref") => true,
+                (true, "\\label") | (false, "\\ref" | "\\autoref" | "\\nameref") => false,
+                (false, "\\cref" | "\\Cref" | "\\labelcref" | "\\cpageref" | "\\Cpageref") => true,
                 _ => continue,
             };
             while title.peek().is_some_and(|token| token.kind.is_trivia()) {
@@ -784,13 +867,13 @@ impl Parser {
             let mut value = String::new();
             for part in title.by_ref() {
                 if part.kind == Kind::CloseBrace {
-                    keys.extend(self.split_keys(token, &value, multiple)?);
+                    groups.push(self.split_keys(token, &value, multiple)?);
                     break;
                 }
                 self.push_literal(token, part, &mut value)?;
             }
         }
-        Ok(keys)
+        Ok(groups)
     }
 
     fn literal(&self, site: Token, range: Range<usize>) -> Result<String, TexDiagnostic> {
@@ -848,7 +931,7 @@ impl Parser {
     }
 
     fn body(&mut self, start: usize) {
-        if self.blocks.is_empty() {
+        if self.blocks.is_empty() || self.at_frame_block() {
             self.adjacent_theorem = None;
             let end = self.input.tokens.len();
             self.paragraph.get_or_insert(start..end).end = end;
@@ -858,14 +941,22 @@ impl Parser {
     fn finish_paragraph(&mut self) {
         self.finish_standalone_diagram();
         if let Some(tokens) = self.paragraph.take() {
-            self.units.push(ScannedUnit {
-                kind: UnitKind::Paragraph,
-                tokens,
-                annotations: BTreeMap::new(),
-                nested_blocks: Vec::new(),
-                heading: None,
-            });
+            if self.at_frame_block() {
+                self.finish_frame_paragraph(tokens);
+            } else {
+                self.emit_paragraph(tokens);
+            }
         }
+    }
+
+    fn emit_paragraph(&mut self, tokens: Range<usize>) {
+        self.units.push(ScannedUnit {
+            kind: UnitKind::Paragraph,
+            tokens,
+            annotations: BTreeMap::new(),
+            nested_blocks: Vec::new(),
+            heading: None,
+        });
     }
 
     fn boundary(&mut self) {
@@ -875,7 +966,7 @@ impl Parser {
 
     fn is_outer(&self) -> bool {
         self.groups.is_empty()
-            && self.math.is_none()
+            && self.math.is_empty()
             && (self.environments.is_empty()
                 || (self.environments.len() == 1 && self.environments[0].name == "document"))
     }
@@ -917,6 +1008,30 @@ impl Parser {
 
 fn is_argument_trivia(kind: Kind) -> bool {
     kind.is_trivia() && !matches!(kind, Kind::LineEnd { blank: true })
+}
+
+fn is_text_command(name: &str) -> bool {
+    matches!(
+        name,
+        "\\text"
+            | "\\textnormal"
+            | "\\textrm"
+            | "\\textsf"
+            | "\\texttt"
+            | "\\textup"
+            | "\\textit"
+            | "\\textsl"
+            | "\\textsc"
+            | "\\textbf"
+            | "\\textmd"
+            | "\\emph"
+            | "\\mbox"
+            | "\\hbox"
+            | "\\vbox"
+            | "\\vtop"
+            | "\\intertext"
+            | "\\shortintertext"
+    )
 }
 
 fn is_boundary(name: &str) -> bool {
@@ -963,6 +1078,7 @@ fn is_structural_environment(name: &str) -> bool {
                 | "gathered"
                 | "multline"
                 | "multline*"
+                | "multlined"
                 | "split"
                 | "cases"
                 | "eqnarray"
@@ -979,6 +1095,8 @@ fn is_structural_environment(name: &str) -> bool {
                 | "smallmatrix"
                 | "tabular"
                 | "tabular*"
+                | "tabularx"
+                | "longtable"
                 | "thebibliography"
         )
 }

@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::{Heading, HeadingLevel, NestedBlock, PermanentId, ProofRelation, SourceSpan, UnitKind};
 
-use super::{scan_tex, DamagedRegion, ScanResult, TexDiagnostic, UnitDamage};
+use super::{scan_tex, DamagedRegion, Frame, ScanResult, TexDiagnostic, UnitDamage};
 
 /// A read-only card for one tracked occurrence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -22,6 +22,8 @@ pub struct PreviewCard {
     pub nested_blocks: Vec<NestedBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<Heading>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Frame>,
     pub section_path: Vec<PreviewSection>,
     /// Indices into the containing preview's damaged regions.
     pub damage: Option<UnitDamage>,
@@ -94,6 +96,7 @@ pub fn preview_tex(root: impl AsRef<Path>, version: impl Into<String>) -> CardPr
                 text,
                 spans,
                 damage: unit.damage(),
+                frame: unit.frame(),
                 proof_of: unit.proof_of,
                 nested_blocks: unit.nested_blocks,
                 heading: unit.heading,

@@ -111,8 +111,10 @@ impl Input {
             sources: Vec::new(),
             tokens: Vec::new(),
         };
-        input.push(Path::new(name), None, false)?;
-        Ok(input)
+        match input.push(Path::new(name), None, false)? {
+            Some(skipped) => Err(skipped),
+            None => Ok(input),
+        }
     }
 
     pub(super) fn expand(
@@ -120,7 +122,7 @@ impl Input {
         command: Token,
         name: &str,
         include: bool,
-    ) -> Result<(), TexDiagnostic> {
+    ) -> Result<Option<TexDiagnostic>, TexDiagnostic> {
         let mut path = PathBuf::from(name);
         if name.is_empty()
             || name.chars().any(|ch| {
@@ -157,7 +159,7 @@ impl Input {
         path: &Path,
         command: Option<Token>,
         include: bool,
-    ) -> Result<(), TexDiagnostic> {
+    ) -> Result<Option<TexDiagnostic>, TexDiagnostic> {
         let requested = self.base.join(path);
         let error_path = command.map_or_else(
             || requested.clone(),
@@ -230,6 +232,15 @@ impl Input {
             }
             let original_text = String::from_utf8(bytes)
                 .map_err(|err| error(DiagnosticKind::InvalidUtf8, err.to_string()))?;
+            if let Some(marker) = latexdiff_marker(&original_text) {
+                return Ok(Some(TexDiagnostic {
+                    severity: Severity::Info,
+                    kind: DiagnosticKind::SkippedLatexdiff,
+                    path: canonical,
+                    range: marker.range(),
+                    message: "latexdiff output, not scanned".into(),
+                }));
+            }
             let id = self.sources.len();
             self.sources.push(Source {
                 path: relative.into(),
@@ -255,7 +266,7 @@ impl Input {
             include: command.filter(|_| include),
         });
         self.occurrences += 1;
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn diagnostic(
@@ -434,34 +445,40 @@ impl Input {
     }
 
     pub(super) fn peek_environment_name(&self) -> Option<&str> {
-        let mut frame = self.frames.last()?.clone();
+        let frame = self.frames.last()?;
         let text = &self.sources[frame.source].original_text;
-        let open = loop {
-            let token = frame.lex(text, self.control_letters)?;
-            if !token.kind.is_trivia() || matches!(token.kind, Kind::LineEnd { blank: true }) {
-                break token;
-            }
-            frame.advance(token, text);
-        };
-        if open.kind != Kind::OpenBrace {
-            return None;
-        }
-        frame.advance(open, text);
-        let mut name = None;
-        while let Some(token) = frame.lex(text, self.control_letters) {
-            match token.kind {
-                Kind::CloseBrace => return name,
-                Kind::Text if name.is_none() => name = Some(&text[token.start..token.end]),
-                Kind::Space | Kind::LineEnd { blank: false } | Kind::Comment => {}
-                _ => break,
-            }
-            frame.advance(token, text);
-        }
-        None
+        frame.peek_braced_word(text, self.control_letters, Kind::Text)
     }
 
     pub(super) fn skip_file(&mut self, site: Token) -> Result<(), TexDiagnostic> {
         self.skip_raw(site, str::len)
+    }
+
+    pub(super) fn frame_overlay(&mut self, site: Token) -> Result<Option<String>, TexDiagnostic> {
+        let mut overlay = None;
+        let mut opened = false;
+        self.skip_raw(site, |rest| {
+            if let Some(body) = rest.strip_prefix('<') {
+                opened = true;
+                if let Some(end) = body
+                    .split(['\r', '\n'])
+                    .next()
+                    .and_then(|line| line.find('>'))
+                {
+                    overlay = Some(body[..end].to_owned());
+                    return end + 2;
+                }
+            }
+            0
+        })?;
+        if opened && overlay.is_none() {
+            return Err(self.diagnostic(
+                site,
+                DiagnosticKind::Incomplete,
+                "unclosed frame overlay",
+            ));
+        }
+        Ok(overlay)
     }
 
     pub(super) fn skip_environment(
@@ -519,6 +536,30 @@ impl Input {
 }
 
 impl Frame {
+    fn peek_braced_word<'a>(
+        &self,
+        text: &'a str,
+        letters: ControlLetters,
+        word_kind: Kind,
+    ) -> Option<&'a str> {
+        let mut cursor = self.clone();
+        let mut next = || loop {
+            let token = cursor.lex(text, letters)?;
+            cursor.advance(token, text);
+            if !matches!(
+                token.kind,
+                Kind::Space | Kind::LineEnd { blank: false } | Kind::Comment
+            ) {
+                return Some(token);
+            }
+        };
+        let open = next()?;
+        let word = next()?;
+        let close = next()?;
+        (open.kind == Kind::OpenBrace && word.kind == word_kind && close.kind == Kind::CloseBrace)
+            .then(|| &text[word.start..word.end])
+    }
+
     fn advance(&mut self, token: Token, text: &str) {
         self.position = token.end;
         match token.kind {
@@ -589,6 +630,59 @@ impl Frame {
             end: start + len,
         })
     }
+}
+
+fn latexdiff_marker(text: &str) -> Option<Token> {
+    if !text.contains("DIF PREAMBLE") && !text.contains("\\DIFadd") && !text.contains("\\DIFdel") {
+        return None;
+    }
+    let letters = ControlLetters::default();
+    let mut cursor = Frame {
+        source: 0,
+        occurrence: 0,
+        position: 0,
+        line_has_content: false,
+        include: None,
+    };
+    let mut depth = 0usize;
+    while let Some(token) = cursor.lex(text, letters) {
+        cursor.advance(token, text);
+        let value = &text[token.start..token.end];
+        match token.kind {
+            Kind::OpenBrace => depth += 1,
+            Kind::CloseBrace => depth = depth.saturating_sub(1),
+            Kind::Comment
+                if depth == 0
+                    && value
+                        .trim_start_matches('%')
+                        .trim_start()
+                        .strip_prefix("DIF PREAMBLE")
+                        .is_some_and(|tail| {
+                            tail.is_empty() || tail.starts_with(char::is_whitespace)
+                        }) =>
+            {
+                return Some(token);
+            }
+            Kind::Command if depth == 0 => match value {
+                "\\begin"
+                    if cursor.peek_braced_word(text, letters, Kind::Text) == Some("document") =>
+                {
+                    break;
+                }
+                "\\providecommand"
+                    if matches!(
+                        cursor.peek_braced_word(text, letters, Kind::Command),
+                        Some("\\DIFadd" | "\\DIFdel")
+                    ) =>
+                {
+                    return Some(token)
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
 }
 
 fn line_end_len(bytes: &[u8]) -> usize {

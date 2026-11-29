@@ -176,6 +176,7 @@ pub enum UnitKind {
     Proof,
     Figure,
     Heading,
+    Frame,
 }
 
 /// The recorded basis for relating a proof to a theorem.
