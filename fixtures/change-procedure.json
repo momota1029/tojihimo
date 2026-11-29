@@ -1,0 +1,59 @@
+{
+  "format_version": 2,
+  "base_version": "previous",
+  "target_version": "current",
+  "changes": [
+    {
+      "before": [0],
+      "after": [0],
+      "resolution": {"state": "resolved", "kind": "edit"},
+      "review_status": "pending",
+      "rationale": "The opening text changed from 前 to 新."
+    },
+    {
+      "before": [2, 3],
+      "after": [2],
+      "resolution": {
+        "state": "unresolved",
+        "candidates": [
+          {"before": [2], "after": [2], "rationale": "The new paragraph could be a shortened version of 候補甲."},
+          {"before": [3], "after": [2], "rationale": "The new paragraph could be a shortened version of 候補乙."}
+        ]
+      },
+      "review_status": "pending",
+      "rationale": "Both previous paragraphs share the retained text."
+    },
+    {
+      "before": [4],
+      "after": [],
+      "resolution": {"state": "resolved", "kind": "delete"},
+      "review_status": "approved",
+      "rationale": "The merged paragraph was removed."
+    },
+    {
+      "before": [],
+      "after": [3],
+      "resolution": {"state": "resolved", "kind": "insert"},
+      "review_status": "approved",
+      "rationale": "A new closing paragraph was added."
+    }
+  ],
+  "proof_notes": [
+    {
+      "kind": "theorem_without_linked_proof",
+      "unit": 4,
+      "ref_keys": ["thm:x"],
+      "adjacent": null,
+      "nearby_candidates": [6],
+      "recorded_candidates": [6]
+    },
+    {
+      "kind": "proof_without_resolved_theorem",
+      "unit": 6,
+      "ref_keys": ["thm:x"],
+      "adjacent": null,
+      "nearby_candidates": [4],
+      "recorded_candidates": [4]
+    }
+  ]
+}

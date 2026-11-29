@@ -1,0 +1,9 @@
+# Fuzukue workspace records
+.fuzukue/
+.labo/
+/threads/
+/inbox/
+/outbox/
+/target/recipe-logs/
+/target/
+/target

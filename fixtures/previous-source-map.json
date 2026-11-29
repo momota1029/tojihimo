@@ -1,0 +1,243 @@
+{
+  "format_version": 2,
+  "snapshot": {
+    "version": "previous",
+    "sources": [
+      {
+        "path": "main.tex",
+        "original_text": "前\\input{shared}後\r\n\r\n\\input{shared}\r\n\r\n候補甲\r\n\r\n候補乙\r\n\r\n丙丁\r\n\\input{statement}\r\n\\input{appendix}\r\n",
+        "range_index": [
+          {"range": {"start": 0, "end": 3}, "ids": ["p-aaaaaaaaaaaa"]},
+          {"range": {"start": 17, "end": 20}, "ids": ["p-aaaaaaaaaaaa"]},
+          {"range": {"start": 42, "end": 51}, "ids": ["p-cccccccccccc"]},
+          {"range": {"start": 55, "end": 64}, "ids": ["p-dddddddddddd"]},
+          {"range": {"start": 68, "end": 74}, "ids": ["p-eeeeeeeeeeee"]}
+        ]
+      },
+      {
+        "path": "shared.tex",
+        "original_text": "世界",
+        "range_index": [{"range": {"start": 0, "end": 6}, "ids": ["p-aaaaaaaaaaaa", "p-bbbbbbbbbbbb"]}]
+      },
+      {
+        "path": "statement.tex",
+        "original_text": "\\begin{theorem}\\label{thm:x}A claim.\\end{theorem}\r\n",
+        "range_index": [{"range": {"start": 0, "end": 49}, "ids": ["p-111111111111"]}]
+      },
+      {
+        "path": "appendix.tex",
+        "original_text": "Appendix context.\r\n\r\n\\begin{proof}[Proof of Theorem~\\ref{thm:x}]A proof.\\end{proof}\r\n",
+        "range_index": [
+          {"range": {"start": 0, "end": 17}, "ids": ["p-222222222222"]},
+          {"range": {"start": 21, "end": 83}, "ids": ["p-333333333333"]}
+        ]
+      }
+    ],
+    "traversal": [
+      {"source_path": "main.tex", "range": {"start": 0, "end": 3}},
+      {"source_path": "shared.tex", "range": {"start": 0, "end": 6}},
+      {"source_path": "main.tex", "range": {"start": 17, "end": 20}},
+      {"source_path": "main.tex", "range": {"start": 20, "end": 24}},
+      {"source_path": "shared.tex", "range": {"start": 0, "end": 6}},
+      {"source_path": "main.tex", "range": {"start": 42, "end": 51}},
+      {"source_path": "main.tex", "range": {"start": 55, "end": 64}},
+      {"source_path": "main.tex", "range": {"start": 68, "end": 74}},
+      {"source_path": "statement.tex", "range": {"start": 0, "end": 49}},
+      {"source_path": "appendix.tex", "range": {"start": 0, "end": 17}},
+      {"source_path": "appendix.tex", "range": {"start": 21, "end": 83}}
+    ],
+    "units": [
+      {
+        "kind": "paragraph",
+        "id": "p-aaaaaaaaaaaa",
+        "spans": [0, 1, 2],
+        "split_parent": null,
+        "annotations": {"example.editor_note": {"version": 1, "note": "Opening paragraph", "tags": ["intro", "reviewed"]}},
+        "content_hash": "sha256:6e81b78b273e9c82c978c8ffe43f5fd353dc7b65cde0e8b1053b7d80c31b4acf"
+      },
+      {
+        "kind": "paragraph",
+        "id": "p-bbbbbbbbbbbb",
+        "spans": [4],
+        "split_parent": null,
+        "content_hash": "sha256:33650a369521ec29f2e26c43d25967535bcb26436755f536735d1ef6e84a1ec5"
+      },
+      {
+        "kind": "paragraph",
+        "id": "p-cccccccccccc",
+        "spans": [5],
+        "split_parent": null,
+        "content_hash": "sha256:c64618625c407c0fc7f421011541c8cdb54b5164d2df95141a76f772ba4da248"
+      },
+      {
+        "kind": "paragraph",
+        "id": "p-dddddddddddd",
+        "spans": [6],
+        "split_parent": "p-cccccccccccc",
+        "content_hash": "sha256:4a9d470317acdc615bc527f192d6c60250fd4686dcf873915674a417de9db049"
+      },
+      {
+        "kind": "paragraph",
+        "id": "p-eeeeeeeeeeee",
+        "spans": [7],
+        "split_parent": null,
+        "content_hash": "sha256:449a5f1250c570e0b0d928f2550f24f3ee8620131f0865dab38936ac47cbd50e"
+      },
+      {
+        "kind": "theorem",
+        "id": "p-111111111111",
+        "spans": [8],
+        "content_hash": "sha256:81169280f17756bffeb7ea4840c9009c53d2a1e0c404c261447faa77a1282a64",
+        "split_parent": null
+      },
+      {
+        "kind": "paragraph",
+        "id": "p-222222222222",
+        "spans": [9],
+        "content_hash": "sha256:1edb1687c378db3ab23334e4303500895b1e918c140ad1b520b5aca16edd9c2d",
+        "split_parent": null
+      },
+      {
+        "kind": "proof",
+        "id": "p-333333333333",
+        "spans": [10],
+        "content_hash": "sha256:99c12fd65b38e4f2e974096a88dac3f7c3a5c1b9e5ae33d33608ffd9247aab9d",
+        "split_parent": null,
+        "proof_of": {"basis": "reference", "label": "thm:x", "theorem_id": "p-111111111111"}
+      }
+    ],
+    "merge_successors": [{"retired": "p-ffffffffffff", "successor": "p-eeeeeeeeeeee"}]
+  },
+  "history": [
+    {
+      "snapshot": {
+        "version": "initial",
+        "sources": [
+          {
+            "path": "main.tex",
+            "original_text": "前\\input{shared}後\r\n\r\n\\input{shared}\r\n\r\n候補甲候補乙\r\n\r\n丙\r\n\r\n丁\r\n\\input{statement}\r\n\\input{appendix}\r\n",
+            "range_index": [
+              {"range": {"start": 0, "end": 3}, "ids": ["p-aaaaaaaaaaaa"]},
+              {"range": {"start": 17, "end": 20}, "ids": ["p-aaaaaaaaaaaa"]},
+              {"range": {"start": 42, "end": 60}, "ids": ["p-cccccccccccc"]},
+              {"range": {"start": 64, "end": 67}, "ids": ["p-eeeeeeeeeeee"]},
+              {"range": {"start": 71, "end": 74}, "ids": ["p-ffffffffffff"]}
+            ]
+          },
+          {
+            "path": "shared.tex",
+            "original_text": "世界",
+            "range_index": [{"range": {"start": 0, "end": 6}, "ids": ["p-aaaaaaaaaaaa", "p-bbbbbbbbbbbb"]}]
+          },
+          {
+            "path": "statement.tex",
+            "original_text": "\\begin{theorem}\\label{thm:x}A claim.\\end{theorem}\r\n",
+            "range_index": [{"range": {"start": 0, "end": 49}, "ids": ["p-111111111111"]}]
+          },
+          {
+            "path": "appendix.tex",
+            "original_text": "Appendix context.\r\n\r\n\\begin{proof}[Proof of Theorem~\\ref{thm:x}]A proof.\\end{proof}\r\n",
+            "range_index": [
+              {"range": {"start": 0, "end": 17}, "ids": ["p-222222222222"]},
+              {"range": {"start": 21, "end": 83}, "ids": ["p-333333333333"]}
+            ]
+          }
+        ],
+        "traversal": [
+          {"source_path": "main.tex", "range": {"start": 0, "end": 3}},
+          {"source_path": "shared.tex", "range": {"start": 0, "end": 6}},
+          {"source_path": "main.tex", "range": {"start": 17, "end": 20}},
+          {"source_path": "main.tex", "range": {"start": 20, "end": 24}},
+          {"source_path": "shared.tex", "range": {"start": 0, "end": 6}},
+          {"source_path": "main.tex", "range": {"start": 42, "end": 60}},
+          {"source_path": "main.tex", "range": {"start": 64, "end": 67}},
+          {"source_path": "main.tex", "range": {"start": 71, "end": 74}},
+          {"source_path": "statement.tex", "range": {"start": 0, "end": 49}},
+          {"source_path": "appendix.tex", "range": {"start": 0, "end": 17}},
+          {"source_path": "appendix.tex", "range": {"start": 21, "end": 83}}
+        ],
+        "units": [
+          {
+            "kind": "paragraph",
+            "id": "p-aaaaaaaaaaaa",
+            "spans": [0, 1, 2],
+            "split_parent": null,
+            "content_hash": "sha256:6e81b78b273e9c82c978c8ffe43f5fd353dc7b65cde0e8b1053b7d80c31b4acf"
+          },
+          {
+            "kind": "paragraph",
+            "id": "p-bbbbbbbbbbbb",
+            "spans": [4],
+            "split_parent": null,
+            "content_hash": "sha256:33650a369521ec29f2e26c43d25967535bcb26436755f536735d1ef6e84a1ec5"
+          },
+          {
+            "kind": "paragraph",
+            "id": "p-cccccccccccc",
+            "spans": [5],
+            "split_parent": null,
+            "content_hash": "sha256:0bae38073771926fdc71f46995bffd5aec09eb51534af76d429194dc0ea92467"
+          },
+          {
+            "kind": "paragraph",
+            "id": "p-eeeeeeeeeeee",
+            "spans": [6],
+            "split_parent": null,
+            "content_hash": "sha256:c680a614513fa8a73542527bd934fca22d0a198eec669fa288f12053150cd7e7"
+          },
+          {
+            "kind": "paragraph",
+            "id": "p-ffffffffffff",
+            "spans": [7],
+            "split_parent": null,
+            "content_hash": "sha256:a523477108776640c54354337aedafe01880168a1c7f76170ec5b79845e6263a"
+          },
+          {
+            "kind": "theorem",
+            "id": "p-111111111111",
+            "spans": [8],
+            "content_hash": "sha256:81169280f17756bffeb7ea4840c9009c53d2a1e0c404c261447faa77a1282a64",
+            "split_parent": null
+          },
+          {
+            "kind": "paragraph",
+            "id": "p-222222222222",
+            "spans": [9],
+            "content_hash": "sha256:1edb1687c378db3ab23334e4303500895b1e918c140ad1b520b5aca16edd9c2d",
+            "split_parent": null
+          },
+          {
+            "kind": "proof",
+            "id": "p-333333333333",
+            "spans": [10],
+            "content_hash": "sha256:99c12fd65b38e4f2e974096a88dac3f7c3a5c1b9e5ae33d33608ffd9247aab9d",
+            "split_parent": null,
+            "proof_of": {"basis": "reference", "label": "thm:x", "theorem_id": "p-111111111111"}
+          }
+        ],
+        "merge_successors": []
+      },
+      "procedure": {
+        "format_version": 2,
+        "base_version": "initial",
+        "target_version": "previous",
+        "changes": [
+          {
+            "before": [2],
+            "after": [2, 3],
+            "resolution": {"state": "resolved", "kind": "split"},
+            "review_status": "approved",
+            "rationale": "The two marked clauses became separate paragraphs."
+          },
+          {
+            "before": [3, 4],
+            "after": [4],
+            "resolution": {"state": "resolved", "kind": "merge"},
+            "review_status": "approved",
+            "rationale": "The paragraph beginning with 丙 absorbed the next paragraph."
+          }
+        ]
+      }
+    }
+  ]
+}

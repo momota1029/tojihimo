@@ -1,0 +1,39 @@
+\subsection{Composition}\label{sec:composition}
+\begin{claim}[Composition~\cite{knuth}]\label{cl:composition}
+The two paths in the square have equal composites.
+\end{claim}
+\begin{proof}
+Both paths are the identity by the calculation
+\begin{align}
+  (g\circ f)(x)&=g(f(x))\\
+               &=x. \qedhere
+\end{align}
+\end{proof}
+
+This paragraph contains a commutative diagram in an equation.
+\begin{equation}
+\begin{tikzcd}
+  X \arrow[r,"f"] \arrow[d,"h"'] & Y \arrow[d,"g"] \\
+
+  Z \arrow[r,"k"'] & W
+\end{tikzcd}
+\end{equation}
+The diagram commutes.
+
+\begin{table}[t]
+\begin{tabular}{ll}
+Object & Image\\
+$X$ & $Y$\\
+\end{tabular}
+\caption{Images of objects.}\label{tab:objects}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.5\textwidth]{square.pdf}
+\begin{tikzpicture}[scale=.5]
+\draw[->] (0,0) -- (1,1);
+\node at (0,0) {$X$};
+\end{tikzpicture}
+\caption{Two paths in the square.}\label{fig:square}
+\end{figure}

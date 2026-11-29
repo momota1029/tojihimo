@@ -1,0 +1,30 @@
+{
+  "format_version": 2,
+  "base_version": "old",
+  "target_version": "damaged",
+  "changes": [
+    {
+      "before": [0],
+      "after": [0],
+      "resolution": {
+        "state": "pending_damage",
+        "stale": [
+          { "id": "p-000000000001", "version": "old", "unit": 0 }
+        ],
+        "candidates": [
+          {
+            "before": [0],
+            "stale_ids": [],
+            "after": [0],
+            "rationale": "Exact text matches. Whole-text distance 0.00%, transport cost 0.00%, and 0 transported characters."
+          }
+        ]
+      },
+      "review_status": "pending",
+      "rationale": "Damaged scan evidence prevents confirming these identities."
+    }
+  ],
+  "damaged_regions": [
+    { "source_path": "main.tex", "range": { "start": 0, "end": 6 } }
+  ]
+}

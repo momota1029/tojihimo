@@ -1,0 +1,50 @@
+{
+  "format_version": 2,
+  "snapshot": {
+    "version": "figure",
+    "sources": [
+      {
+        "path": "main.tex",
+        "original_text": "\\begin{figure}\\label{fig:demo}Diagram.\\end{figure}",
+        "range_index": [
+          {
+            "range": {
+              "start": 0,
+              "end": 50
+            },
+            "ids": [
+              "p-000000000001"
+            ]
+          }
+        ]
+      }
+    ],
+    "traversal": [
+      {
+        "source_path": "main.tex",
+        "range": {
+          "start": 0,
+          "end": 50
+        }
+      }
+    ],
+    "units": [
+      {
+        "kind": "figure",
+        "id": "p-000000000001",
+        "spans": [
+          0
+        ],
+        "content_hash": "sha256:c2fb214bedfbe69e93d0d5dc15b17c189fce8fd199d3dc9fb28644cfbacdd3bf",
+        "split_parent": null,
+        "annotations": {
+          "tojihimo.tex.figure_labels": [
+            "fig:demo"
+          ]
+        }
+      }
+    ],
+    "merge_successors": []
+  },
+  "history": []
+}

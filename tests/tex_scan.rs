@@ -1,0 +1,1944 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tojihimo::reconciliation::{initialize_tex, reconcile_tex, ScannedProofRelation};
+use tojihimo::tex::{scan_tex, DiagnosticKind, ProofHints, ScanResult, Severity};
+use tojihimo::{
+    ByteRange, ContentHash, ProofRelation, RecoveryKind, Resolution, Snapshot, SourceMap,
+    SourceSpan, UnitKind, FORMAT_VERSION,
+};
+
+struct Manuscript(PathBuf);
+
+impl Manuscript {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "tojihimo-tex-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let manuscript = Self(directory);
+        for &(path, text) in files {
+            let path = manuscript.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        manuscript
+    }
+
+    fn root(&self) -> PathBuf {
+        self.0.join("main.tex")
+    }
+
+    fn result(&self) -> ScanResult {
+        let result = scan_tex(self.root(), "scan");
+        result.snapshot.validate().unwrap();
+        result
+    }
+
+    fn scan(&self) -> Snapshot {
+        let result = self.result();
+        assert!(result.clean, "{:?}", result.diagnostics);
+        assert!(result.damaged_regions.is_empty());
+        result.snapshot
+    }
+}
+
+impl Drop for Manuscript {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fragments(snapshot: &Snapshot, unit: usize) -> Vec<(&str, &str)> {
+    snapshot.units[unit]
+        .spans
+        .iter()
+        .map(|&index| {
+            let span = &snapshot.traversal[index];
+            let source = snapshot
+                .sources
+                .iter()
+                .find(|source| source.path == span.source_path)
+                .unwrap();
+            let ByteRange { start, end } = span.range;
+            (source.path.as_str(), &source.original_text[start..end])
+        })
+        .collect()
+}
+
+#[test]
+fn traverses_nested_and_repeated_inputs_with_exact_utf8_ranges() {
+    let root = concat!(
+        "\\documentclass{article}\r\n\\begin{document}\r\n",
+        "前\\input{parts/outer}後\r\n続き\r\n\r\n",
+        "\\input{leaf}\r\n\r\n\\input leaf\r\n",
+        "\\end{document}\r\nignored"
+    );
+    let files = [
+        ("main.tex", root),
+        ("parts/outer.tex", "中\\input{leaf.tex}間"),
+        ("leaf.tex", "世界"),
+    ];
+    let manuscript = Manuscript::new(&files);
+    let snapshot = manuscript.scan();
+
+    assert_eq!(snapshot.sources.len(), 3);
+    assert_eq!(snapshot.units.len(), 3);
+    assert!(snapshot
+        .units
+        .iter()
+        .all(|unit| unit.kind == UnitKind::Paragraph));
+    let opening = [
+        ("main.tex", "前"),
+        ("parts/outer.tex", "中"),
+        ("leaf.tex", "世界"),
+        ("parts/outer.tex", "間"),
+        ("main.tex", "後\r\n続き"),
+    ];
+    assert_eq!(fragments(&snapshot, 0), opening);
+    assert_eq!(fragments(&snapshot, 1), [("leaf.tex", "世界")]);
+    assert_eq!(fragments(&snapshot, 2), [("leaf.tex", "世界")]);
+    assert_eq!(
+        snapshot.units[0].content_hash,
+        ContentHash::of_fragments(opening.map(|(_, fragment)| fragment))
+    );
+
+    let positions = [
+        snapshot.units[0].spans[2],
+        snapshot.units[1].spans[0],
+        snapshot.units[2].spans[0],
+    ];
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    for index in positions {
+        assert_eq!(
+            snapshot.traversal[index].range,
+            ByteRange { start: 0, end: 6 }
+        );
+    }
+    let start = root.find('前').unwrap();
+    assert_eq!(
+        snapshot.traversal[snapshot.units[0].spans[0]].range,
+        ByteRange {
+            start,
+            end: start + '前'.len_utf8()
+        }
+    );
+    assert_eq!(snapshot.sources[2].range_index.len(), 1);
+    assert_eq!(
+        snapshot.sources[2].ids_at(&ByteRange { start: 0, end: 6 }),
+        Some([].as_slice())
+    );
+    for (path, text) in files {
+        assert_eq!(fs::read(manuscript.0.join(path)).unwrap(), text.as_bytes());
+    }
+}
+
+#[test]
+fn repeated_input_ranges_can_belong_to_the_same_unit() {
+    let manuscript = Manuscript::new(&[
+        ("main.tex", r"\input{piece}\input{piece}"),
+        ("piece.tex", "同じ"),
+    ]);
+    let snapshot = manuscript.scan();
+    assert_eq!(snapshot.units.len(), 1);
+    assert_eq!(
+        fragments(&snapshot, 0),
+        [("piece.tex", "同じ"), ("piece.tex", "同じ")],
+    );
+    assert_eq!(snapshot.units[0].spans, [0, 1]);
+    assert_eq!(snapshot.traversal[0], snapshot.traversal[1]);
+    assert_eq!(snapshot.sources[1].range_index.len(), 1);
+}
+
+#[test]
+fn include_has_paragraph_boundaries_and_can_traverse_input() {
+    let manuscript = Manuscript::new(&[
+        ("main.tex", "Before\\include{parts/chapter}After"),
+        ("parts/chapter.tex", "a\\input{leaf}c"),
+        ("leaf.tex", "b"),
+    ]);
+    let snapshot = manuscript.scan();
+    assert_eq!(snapshot.units.len(), 3);
+    assert_eq!(fragments(&snapshot, 0), [("main.tex", "Before")]);
+    assert_eq!(
+        fragments(&snapshot, 1),
+        [
+            ("parts/chapter.tex", "a"),
+            ("leaf.tex", "b"),
+            ("parts/chapter.tex", "c")
+        ]
+    );
+    assert_eq!(fragments(&snapshot, 2), [("main.tex", "After")]);
+}
+
+#[test]
+fn adjacent_proof_has_its_own_unit_and_comment_trivia_is_allowed() {
+    let theorem = r"\begin{lemma}\label{lem:one}Claim.\end{lemma}";
+    let proof = r"\begin{proof}Argument.\end{proof}";
+    let root = format!("{theorem} % TeX \\\\begin{{proof}} in a comment\r\n \t\r\n{proof}");
+    let snapshot = Manuscript::new(&[("main.tex", &root)]).scan();
+    assert_eq!(
+        snapshot
+            .units
+            .iter()
+            .map(|unit| unit.kind)
+            .collect::<Vec<_>>(),
+        [UnitKind::Theorem, UnitKind::Proof]
+    );
+    assert_eq!(fragments(&snapshot, 0), [("main.tex", theorem)]);
+    assert_eq!(fragments(&snapshot, 1), [("main.tex", proof)]);
+    assert_eq!(
+        snapshot.units[0].theorem_labels().collect::<Vec<_>>(),
+        ["lem:one"]
+    );
+    assert_eq!(
+        snapshot.units[1].proof_hints(),
+        Some(ProofHints {
+            ref_keys: vec![],
+            adjacent_theorem: Some(0)
+        })
+    );
+    let notes = snapshot.proof_notes();
+    assert_eq!(notes[1].adjacent, Some(0));
+    assert_eq!(notes[1].nearby_candidates, [0]);
+    assert_eq!(
+        snapshot.units[1].proof_of,
+        Some(ProofRelation::Unresolved {
+            ref_keys: vec![],
+            candidate_theorems: vec![],
+        })
+    );
+}
+
+#[test]
+fn distant_proof_keeps_ordered_title_references_only() {
+    let root = concat!(
+        "\\newtheorem{claim}{Claim}[section]\n\\begin{document}\n",
+        "\\begin{claim}\\label{thm:x}A claim.\\label{thm:alias}\\end{claim}\n",
+        "\\appendix\\section*{Proofs [and details]}\n",
+        "\\begin{proof}[Proof of Theorem~\\ref{thm:x}; see {\\cref{thm:y, thm:alias, thm:z}}]\n",
+        "See \\ref{ignored:body}.\\end{proof}\n",
+        "\\end{document}\n"
+    );
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    let snapshot = &result.snapshot;
+    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(
+        snapshot.units[0].theorem_labels().collect::<Vec<_>>(),
+        ["thm:x", "thm:alias"]
+    );
+    let proof = &snapshot.units[1];
+    assert_eq!(proof.kind, UnitKind::Proof);
+    assert_eq!(
+        proof.proof_hints(),
+        Some(ProofHints {
+            ref_keys: ["thm:x", "thm:y", "thm:alias", "thm:z"]
+                .map(String::from)
+                .to_vec(),
+            adjacent_theorem: None,
+        })
+    );
+    assert_eq!(
+        result.proof_relations()[1],
+        Some(ScannedProofRelation::Reference {
+            label: "thm:x".into(),
+            theorem: 0,
+        })
+    );
+    let notes = snapshot.proof_notes();
+    assert_eq!(notes[1].ref_keys, ["thm:alias", "thm:x", "thm:y", "thm:z"]);
+    assert_eq!(notes[1].adjacent, None);
+    assert_eq!(notes[1].recorded_candidates, [0]);
+
+    let restored: Snapshot =
+        serde_json::from_str(&serde_json::to_string(snapshot).unwrap()).unwrap();
+    assert_eq!(&restored, snapshot);
+
+    let map = initialize_tex(result).unwrap();
+    assert_eq!(
+        map.snapshot.units[1].proof_of,
+        Some(ProofRelation::Reference {
+            label: "thm:x".into(),
+            theorem_id: map.snapshot.units[0].id.clone().unwrap(),
+        })
+    );
+    assert!(map.snapshot.proof_notes().is_empty());
+}
+
+#[test]
+fn proof_in_another_input_file_and_theorem_spanning_files() {
+    let root = r"\begin{theorem}主張。\input{statement}% gap
+\section{Proofs}\input{proofs}";
+    let result = Manuscript::new(&[
+        ("main.tex", root),
+        ("statement.tex", r"\label{thm:cross}More.\end{theorem}"),
+        (
+            "proofs.tex",
+            r"\begin{proof}[For \ref{thm:cross}]証明。\input{proof-end}",
+        ),
+        ("proof-end.tex", r"Done.\end{proof}"),
+    ])
+    .result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    let snapshot = &result.snapshot;
+
+    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(
+        fragments(snapshot, 0),
+        [
+            ("main.tex", r"\begin{theorem}主張。"),
+            ("statement.tex", r"\label{thm:cross}More.\end{theorem}"),
+        ]
+    );
+    assert_eq!(
+        fragments(snapshot, 1),
+        [
+            ("proofs.tex", r"\begin{proof}[For \ref{thm:cross}]証明。"),
+            ("proof-end.tex", r"Done.\end{proof}"),
+        ]
+    );
+    assert_eq!(
+        snapshot.units[0].theorem_labels().collect::<Vec<_>>(),
+        ["thm:cross"]
+    );
+    assert_eq!(
+        snapshot.units[1].proof_hints(),
+        Some(ProofHints {
+            ref_keys: vec!["thm:cross".into()],
+            adjacent_theorem: None
+        })
+    );
+    let map = initialize_tex(result).unwrap();
+    assert_eq!(
+        map.snapshot.units[1].proof_of,
+        Some(ProofRelation::Reference {
+            label: "thm:cross".into(),
+            theorem_id: map.snapshot.units[0].id.clone().unwrap(),
+        })
+    );
+}
+
+#[test]
+fn proof_without_a_hint_stays_unlinked() {
+    let root = r"\begin{theorem}Claim.\end{theorem}
+\section{Another section}
+\begin{proof}There is no title.\end{proof}";
+    let snapshot = Manuscript::new(&[("main.tex", root)]).scan();
+    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(snapshot.units[1].kind, UnitKind::Proof);
+    assert_eq!(
+        snapshot.units[1].proof_hints(),
+        Some(ProofHints {
+            ref_keys: vec![],
+            adjacent_theorem: None
+        })
+    );
+    let notes = snapshot.proof_notes();
+    assert_eq!(notes[1].adjacent, None);
+    assert_eq!(notes[1].nearby_candidates, [0]);
+    assert!(notes[1].recorded_candidates.is_empty());
+}
+
+#[test]
+fn unique_reference_takes_precedence_over_adjacency() {
+    let result = Manuscript::new(&[(
+        "main.tex",
+        concat!(
+            "\\begin{theorem}\\label{thm:first}One.\\end{theorem}\n",
+            "\\begin{theorem}\\label{thm:second}Two.\\end{theorem}\n",
+            "\\begin{proof}[Proof of \\ref{thm:first}]Argument.\\end{proof}\n",
+        ),
+    )])
+    .result();
+    let map = initialize_tex(result).unwrap();
+    assert_eq!(
+        map.snapshot.units[2].proof_hints(),
+        Some(ProofHints {
+            ref_keys: vec!["thm:first".into()],
+            adjacent_theorem: Some(1)
+        })
+    );
+    assert_eq!(
+        map.snapshot.units[2].proof_of,
+        Some(ProofRelation::Reference {
+            label: "thm:first".into(),
+            theorem_id: map.snapshot.units[0].id.clone().unwrap(),
+        })
+    );
+}
+
+#[test]
+fn conflicting_explicit_references_preserve_forward_and_backward_candidates() {
+    let result = Manuscript::new(&[(
+        "main.tex",
+        concat!(
+            "\\begin{theorem}\\label{thm:first}One.\\end{theorem}\n",
+            "\\begin{lemma}Adjacent.\\end{lemma}\n",
+            "\\begin{proof}[For \\cref{thm:last,thm:first}]Argument.\\end{proof}\n",
+            "\\begin{theorem}\\label{thm:last}Last.\\end{theorem}\n",
+        ),
+    )])
+    .result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    let map = initialize_tex(result).unwrap();
+    assert_eq!(
+        map.snapshot.units[2].proof_of,
+        Some(ProofRelation::Unresolved {
+            ref_keys: vec!["thm:last".into(), "thm:first".into()],
+            candidate_theorems: vec![0, 3],
+        })
+    );
+    let notes = &map.history.last().unwrap().procedure.proof_notes;
+    assert_eq!(notes[2].unit, 2);
+    assert_eq!(notes[2].adjacent, Some(1));
+    assert_eq!(notes[2].nearby_candidates, [1, 3]);
+    assert_eq!(notes[2].recorded_candidates, [0, 3]);
+}
+
+#[test]
+fn repeated_input_cannot_resolve_a_reference_to_a_duplicated_label() {
+    let theorem = r"\begin{theorem}\label{thm:repeat}Repeated.\end{theorem}";
+    let proof = r"\begin{proof}[For \ref{thm:repeat}]Argument.\end{proof}";
+    let original = format!("\\input{{claim}}\n{proof}");
+    let original = Manuscript::new(&[("main.tex", &original), ("claim.tex", theorem)]);
+    let previous = initialize_tex(original.result()).unwrap();
+    assert!(matches!(
+        previous.snapshot.units[1].proof_of,
+        Some(ProofRelation::Reference { .. })
+    ));
+
+    let expanded = format!("\\input{{claim}}\n\\input{{claim}}\n\\section{{Proofs}}\n{proof}");
+    let expanded = Manuscript::new(&[("main.tex", &expanded), ("claim.tex", theorem)]);
+    let result = scan_tex(expanded.root(), "repeated");
+    assert!(result.clean, "{:?}", result.diagnostics);
+    assert_eq!(
+        fragments(&result.snapshot, 0),
+        fragments(&result.snapshot, 1)
+    );
+    let map = reconcile_tex(&previous, result).unwrap();
+    for theorem in &map.snapshot.units[..2] {
+        assert_eq!(theorem.theorem_labels().collect::<Vec<_>>(), ["thm:repeat"]);
+    }
+    assert_eq!(
+        map.snapshot.units[2].proof_of,
+        Some(ProofRelation::Unresolved {
+            ref_keys: vec!["thm:repeat".into()],
+            candidate_theorems: vec![0, 1],
+        })
+    );
+    let notes = &map.history.last().unwrap().procedure.proof_notes;
+    assert_eq!(notes[2].adjacent, None);
+    assert_eq!(notes[2].nearby_candidates, [1]);
+    assert_eq!(notes[2].recorded_candidates, [0, 1]);
+}
+
+#[test]
+fn repeating_a_label_fragment_inside_one_theorem_is_also_ambiguous() {
+    let result = Manuscript::new(&[
+        (
+            "main.tex",
+            concat!(
+                "\\begin{theorem}\\input{key}\\input{key}Statement.\\end{theorem}\n",
+                "\\begin{proof}[For \\ref{thm:duplicate}]Argument.\\end{proof}\n",
+            ),
+        ),
+        ("key.tex", r"\label{thm:duplicate}"),
+    ])
+    .result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    assert_eq!(
+        result.snapshot.units[0]
+            .theorem_labels()
+            .collect::<Vec<_>>(),
+        ["thm:duplicate", "thm:duplicate"]
+    );
+    assert_eq!(
+        result.proof_relations()[1],
+        Some(ScannedProofRelation::Unresolved {
+            ref_keys: vec!["thm:duplicate".into()],
+            candidate_theorems: vec![0],
+        })
+    );
+}
+
+#[test]
+fn escaped_symbols_comments_and_nested_math_keep_paragraph_structure() {
+    let root = concat!(
+        "Before \\% \\{ \\$ % \\input{absent}\r",
+        "% a comment-only line\r",
+        "\\[\\begin{aligned} x &= y \\\\ z &= w \\end{aligned}\\]\r",
+        "After $x$$y$ and $$x+y$$.\r \t\rNext."
+    );
+    let snapshot = Manuscript::new(&[("main.tex", root)]).scan();
+    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(
+        fragments(&snapshot, 0),
+        [("main.tex", root.split("\r \t\r").next().unwrap())]
+    );
+    assert_eq!(fragments(&snapshot, 1), [("main.tex", "Next.")]);
+}
+
+#[test]
+fn structural_errors_and_input_warnings_have_byte_locations() {
+    let cases = [
+        (
+            r"前 \begin{proof}[Unfinished",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            "[",
+        ),
+        (
+            r"前 \begin{theorem}Text\end{lemma}",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            r"\end",
+        ),
+        (
+            r"前 {unclosed",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            "{",
+        ),
+        (
+            r"前 $unclosed",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            "$",
+        ),
+        (
+            r"前 \input",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            r"\input",
+        ),
+        (
+            r"\documentclass{article}No document yet.",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            r"\documentclass",
+        ),
+        (
+            r"\begin{document}Not closed.",
+            DiagnosticKind::Incomplete,
+            Severity::Error,
+            r"\begin",
+        ),
+        (
+            r"前 \input{missing}",
+            DiagnosticKind::Io,
+            Severity::Error,
+            r"\input",
+        ),
+        (
+            r"前 \input{\jobname}",
+            DiagnosticKind::Unsupported,
+            Severity::Warning,
+            r"\jobname",
+        ),
+        (
+            r"前 \input{../main}",
+            DiagnosticKind::InvalidInput,
+            Severity::Error,
+            r"\input",
+        ),
+    ];
+    for (root, kind, severity, location) in cases {
+        let manuscript = Manuscript::new(&[("main.tex", root)]);
+        let result = manuscript.result();
+        assert!(!result.clean);
+        let error = &result.diagnostics[0];
+        assert_eq!(error.kind, kind, "{root}: {error}");
+        assert_eq!(error.severity, severity);
+        assert_eq!(error.path, manuscript.root().canonicalize().unwrap());
+        assert_eq!(&root[error.range.start..error.range.end], location);
+        assert_eq!(fs::read_to_string(manuscript.root()).unwrap(), root);
+    }
+}
+
+#[test]
+fn detects_cycles_at_the_input_call_site_including_at_eof() {
+    let manuscript = Manuscript::new(&[("main.tex", r"\input loop"), ("loop.tex", r"\input main")]);
+    let result = manuscript.result();
+    assert!(!result.clean);
+    let error = &result.diagnostics[0];
+    assert_eq!(error.kind, DiagnosticKind::InputCycle);
+    assert_eq!(error.path.file_name(), Path::new("loop.tex").file_name());
+    assert_eq!(error.range, ByteRange { start: 0, end: 6 });
+}
+
+#[test]
+fn rejects_invalid_utf8_in_an_input() {
+    let manuscript = Manuscript::new(&[("main.tex", r"\input{invalid}")]);
+    fs::write(manuscript.0.join("invalid.tex"), [0xff]).unwrap();
+    let result = manuscript.result();
+    assert!(!result.clean);
+    let error = &result.diagnostics[0];
+    assert_eq!(error.kind, DiagnosticKind::InvalidUtf8);
+    assert!(error.message.contains("invalid.tex"));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_an_input_symlink_that_leaves_the_root_directory() {
+    let manuscript = Manuscript::new(&[("main.tex", r"\input{outside}")]);
+    let outside = Manuscript::new(&[("main.tex", "Outside.")]);
+    std::os::unix::fs::symlink(outside.root(), manuscript.0.join("outside.tex")).unwrap();
+    let result = manuscript.result();
+    assert!(!result.clean);
+    let error = &result.diagnostics[0];
+    assert_eq!(error.kind, DiagnosticKind::InvalidInput);
+}
+
+fn damage_text(result: &ScanResult, unit: usize) -> Vec<&str> {
+    result.snapshot.units[unit]
+        .damage()
+        .expect("damaged unit")
+        .region_indices
+        .iter()
+        .flat_map(|&index| &result.damaged_regions[index].fragments)
+        .map(|span| {
+            let source = result
+                .snapshot
+                .sources
+                .iter()
+                .find(|source| source.path == span.source_path)
+                .unwrap();
+            &source.original_text[span.range.start..span.range.end]
+        })
+        .collect()
+}
+
+#[test]
+fn recovers_an_unclosed_theorem_at_the_next_section() {
+    let opening = r"\begin{theorem}\label{thm:broken}Incomplete.";
+    let root = format!("Before.\n\n{opening}\n\n\\section{{Next}}\nAfter.");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    let snapshot = &result.snapshot;
+
+    assert!(!result.clean);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(snapshot.units.len(), 3);
+    assert_eq!(fragments(snapshot, 0), [("main.tex", "Before.")]);
+    assert_eq!(snapshot.units[1].kind, UnitKind::Theorem);
+    assert_eq!(
+        snapshot.units[1].theorem_labels().collect::<Vec<_>>(),
+        ["thm:broken"]
+    );
+    assert_eq!(damage_text(&result, 1), [format!("{opening}\n\n")]);
+    assert_eq!(fragments(snapshot, 2), [("main.tex", "After.")]);
+    assert!(!snapshot.units[0].is_damaged());
+    assert!(!snapshot.units[2].is_damaged());
+}
+
+#[test]
+fn recovers_an_unclosed_theorem_at_a_new_theorem_and_the_document_end() {
+    let root = concat!(
+        "\\begin{document}\nBefore.\n\n",
+        "\\begin{theorem}First.\n",
+        "\\begin{lemma}Valid.\\end{lemma}\n",
+        "\\begin{theorem}Last.\n",
+        "\\end{document}\n"
+    );
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    let units = &result.snapshot.units;
+    assert_eq!(result.diagnostics.len(), 2);
+    assert_eq!(units.len(), 4);
+    assert!(!units[0].is_damaged());
+    assert_eq!(damage_text(&result, 1), ["\\begin{theorem}First.\n"]);
+    assert_eq!(
+        fragments(&result.snapshot, 2),
+        [("main.tex", r"\begin{lemma}Valid.\end{lemma}")]
+    );
+    assert!(!units[2].is_damaged());
+    assert_eq!(damage_text(&result, 3), ["\\begin{theorem}Last.\n"]);
+}
+
+#[test]
+fn stray_end_of_unknown_environment_is_opaque_and_local() {
+    let proof = r"\begin{proof}Argument.\end{proof}";
+    let root = format!("Before.\n\n\\end{{unknown}}\n\n{proof}");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    let snapshot = &result.snapshot;
+    assert!(result.clean);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].severity, Severity::Info);
+    assert!(result.damaged_regions.is_empty());
+    let range = &result.diagnostics[0].range;
+    assert_eq!(&root[range.start..range.end], r"\end");
+    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(fragments(snapshot, 1), [("main.tex", proof)]);
+    assert!(snapshot.units.iter().all(|unit| !unit.is_damaged()));
+}
+
+#[test]
+fn unbalanced_braces_damage_only_the_current_paragraph() {
+    let root = "前。\r\n\r\nDamaged {未完成。\r\n\r\n後。";
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    let snapshot = &result.snapshot;
+    assert!(!result.clean);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(snapshot.units.len(), 3);
+    assert_eq!(fragments(snapshot, 0), [("main.tex", "前。")]);
+    assert_eq!(fragments(snapshot, 1), [("main.tex", "Damaged {未完成。")]);
+    assert_eq!(damage_text(&result, 1), ["{未完成。\r\n"]);
+    assert_eq!(fragments(snapshot, 2), [("main.tex", "後。")]);
+    assert!(!snapshot.units[0].is_damaged());
+    assert!(!snapshot.units[2].is_damaged());
+
+    let balanced = Manuscript::new(&[("main.tex", "One {group\n\ncontinues} here.")]).scan();
+    assert_eq!(balanced.units.len(), 1);
+}
+
+#[test]
+fn missing_input_is_skipped_and_other_inputs_are_still_visited() {
+    let root = "Before.\n\nStart \\input{missing} end.\n\n\\input{present}";
+    let result = Manuscript::new(&[("main.tex", root), ("present.tex", "After.")]).result();
+    let snapshot = &result.snapshot;
+    assert!(!result.clean);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].kind, DiagnosticKind::Io);
+    assert_eq!(snapshot.units.len(), 3);
+    assert_eq!(fragments(snapshot, 0), [("main.tex", "Before.")]);
+    assert_eq!(damage_text(&result, 1), [r"\input{missing}"]);
+    assert_eq!(fragments(snapshot, 2), [("present.tex", "After.")]);
+    assert!(!snapshot.units[0].is_damaged());
+    assert!(!snapshot.units[2].is_damaged());
+    assert_eq!(result.damaged_regions[0].diagnostic, 0);
+
+    let restored: ScanResult =
+        serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+    assert_eq!(restored, result);
+}
+
+#[test]
+fn opaque_conditional_does_not_visit_either_branch() {
+    let root = concat!(
+        "Before.\n\n",
+        "\\iffalse\\input{missing}\\else\\input{also-missing}\\fi\n\n",
+        "After."
+    );
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    assert!(result.clean);
+    assert!(result.damaged_regions.is_empty());
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].kind, DiagnosticKind::Unsupported);
+    assert_eq!(result.diagnostics[0].severity, Severity::Info);
+    assert_eq!(result.snapshot.sources.len(), 1);
+    assert_eq!(result.snapshot.units.len(), 2);
+    assert!(result.snapshot.units.iter().all(|unit| !unit.is_damaged()));
+}
+
+#[test]
+fn unterminated_conditional_damages_expanded_input_through_eof() {
+    let root = "Before.\n\n\\input{part}\n\nAfter.";
+    let part = "\\iffalse\\iftrue\\fi\r\n% \\fi\r\n\\verb|\\fi|";
+    let manuscript = Manuscript::new(&[("main.tex", root), ("part.tex", part)]);
+    let result = manuscript.result();
+    assert!(!result.clean);
+    let [diagnostic] = result.diagnostics.as_slice() else {
+        panic!("{:?}", result.diagnostics);
+    };
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!(diagnostic.kind, DiagnosticKind::Incomplete);
+    assert_eq!(diagnostic.path, manuscript.0.join("part.tex"));
+    assert_eq!(diagnostic.range, ByteRange { start: 0, end: 8 });
+
+    let [region] = result.damaged_regions.as_slice() else {
+        panic!("{:?}", result.damaged_regions);
+    };
+    assert_eq!(region.diagnostic, 0);
+    assert_eq!(
+        region.fragments,
+        [
+            SourceSpan {
+                source_path: "part.tex".into(),
+                range: ByteRange {
+                    start: 0,
+                    end: part.len(),
+                },
+            },
+            SourceSpan {
+                source_path: "main.tex".into(),
+                range: ByteRange {
+                    start: root.len() - "\n\nAfter.".len(),
+                    end: root.len(),
+                },
+            },
+        ]
+    );
+    assert_eq!(result.snapshot.units.len(), 1);
+    assert!(!result.snapshot.units[0].is_damaged());
+    assert_eq!(fragments(&result.snapshot, 0), [("main.tex", "Before.")]);
+}
+
+#[test]
+fn unreadable_root_returns_an_empty_result_with_a_diagnostic() {
+    let result = Manuscript::new(&[]).result();
+    assert!(!result.clean);
+    assert!(result.snapshot.units.is_empty());
+    assert_eq!(result.diagnostics[0].kind, DiagnosticKind::Io);
+    assert_eq!(result.diagnostics[0].range, ByteRange { start: 0, end: 0 });
+}
+
+#[test]
+fn damage_is_attached_to_the_affected_input_occurrence() {
+    let root = concat!(
+        "\\begin{theorem}\\input{piece}\n\n",
+        "\\appendix\\section{Next}\n\\input{piece}"
+    );
+    let result = Manuscript::new(&[("main.tex", root), ("piece.tex", "Same.")]).result();
+    let units = &result.snapshot.units;
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].kind, UnitKind::Theorem);
+    assert!(units[0].is_damaged());
+    assert_eq!(
+        damage_text(&result, 0),
+        [r"\begin{theorem}", "Same.", "\n\n"]
+    );
+    assert_eq!(fragments(&result.snapshot, 1), [("piece.tex", "Same.")]);
+    assert!(!units[1].is_damaged());
+}
+
+#[test]
+fn unclosed_proof_title_does_not_consume_the_next_environment() {
+    let root = concat!(
+        "\\begin{proof}[Unfinished",
+        "\\end{proof}\n",
+        "\\begin{theorem}Valid.\\end{theorem}"
+    );
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    let units = &result.snapshot.units;
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].kind, UnitKind::Proof);
+    assert_eq!(damage_text(&result, 0), [r"\begin{proof}[Unfinished"]);
+    assert_eq!(units[1].kind, UnitKind::Theorem);
+    assert!(!units[1].is_damaged());
+}
+
+#[test]
+fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
+    let root = concat!(
+        "\\begin{theorem}\\label{thm:result}\\input{piece}\\end{theorem}\n\n",
+        "\\section{Next}\n\\input{piece}\n\n",
+        "\\begin{proof}[Proof of \\ref{thm:result}]The claim follows.\\end{proof}\n",
+    );
+    let manuscript = Manuscript::new(&[("main.tex", root), ("piece.tex", "主張。")]);
+    let scan = scan_tex(manuscript.root(), "before");
+    let traversal = scan.snapshot.traversal.clone();
+    let initial = initialize_tex(scan).unwrap();
+    let original = &initial.snapshot.units;
+    let theorem = original[0].id.clone().unwrap();
+    let paragraph = original[1].id.clone().unwrap();
+    let proof = original[2].id.clone().unwrap();
+    assert_eq!(initial.format_version, FORMAT_VERSION);
+    assert_eq!(initial.snapshot.traversal, traversal);
+    assert_eq!(
+        fragments(&initial.snapshot, 0),
+        [
+            ("main.tex", r"\begin{theorem}\label{thm:result}"),
+            ("piece.tex", "主張。"),
+            ("main.tex", r"\end{theorem}"),
+        ]
+    );
+    assert_ne!(original[0].spans[1], original[1].spans[0]);
+    assert_eq!(
+        traversal[original[0].spans[1]],
+        traversal[original[1].spans[0]]
+    );
+    assert_eq!(
+        initial.snapshot.sources[1].ids_at(&traversal[original[0].spans[1]].range),
+        Some([theorem.clone(), paragraph.clone()].as_slice())
+    );
+
+    fs::write(manuscript.root(), root.replace(r"\end{theorem}", "")).unwrap();
+    let scan = scan_tex(manuscript.root(), "broken");
+    assert!(!scan.clean);
+    assert!(scan.snapshot.units[0].is_damaged());
+    assert!(!scan.snapshot.units[1].is_damaged());
+    let damaged = reconcile_tex(&initial, scan.clone()).unwrap();
+    let procedure = &damaged.history.last().unwrap().procedure;
+    let metadata = procedure.tex_scan.as_ref().unwrap();
+    assert_eq!(metadata.diagnostics, scan.diagnostics);
+    assert_eq!(metadata.damaged_regions, scan.damaged_regions);
+    assert_eq!(
+        damaged.snapshot.units[0].damage(),
+        scan.snapshot.units[0].damage()
+    );
+    assert_eq!(damaged.snapshot.units[1].id.as_ref(), Some(&paragraph));
+    assert_eq!(damaged.snapshot.units[2].id.as_ref(), Some(&proof));
+    assert!(damaged.snapshot.units[0].id.is_none());
+    assert!(damaged.snapshot.unit_by_id(&theorem).is_none());
+    assert!(procedure.changes.iter().any(|change| matches!(
+        &change.resolution,
+        Resolution::PendingDamage { stale, .. }
+            if stale.len() == 1 && stale[0].id == theorem && stale[0].version == "before"
+    )));
+    assert_eq!(
+        damaged.snapshot.units[2].proof_of,
+        Some(ProofRelation::Unresolved {
+            ref_keys: vec!["thm:result".into()],
+            candidate_theorems: vec![0],
+        })
+    );
+
+    let saved: SourceMap = serde_json::from_str(&serde_json::to_string(&damaged).unwrap()).unwrap();
+    assert_eq!(damaged, saved);
+    fs::write(manuscript.root(), root).unwrap();
+    let repaired = reconcile_tex(&saved, scan_tex(manuscript.root(), "repaired")).unwrap();
+    let procedure = &repaired.history.last().unwrap().procedure;
+    assert!(procedure.tex_scan.as_ref().unwrap().is_clean());
+    assert!(repaired
+        .snapshot
+        .units
+        .iter()
+        .all(|unit| !unit.is_damaged()));
+    assert_eq!(repaired.snapshot.units[0].id.as_ref(), Some(&theorem));
+    assert_eq!(repaired.snapshot.units[1].id.as_ref(), Some(&paragraph));
+    assert_eq!(repaired.snapshot.units[2].id.as_ref(), Some(&proof));
+    assert!(procedure.changes.iter().any(|change| matches!(
+        &change.resolution,
+        Resolution::Recovered { kind: RecoveryKind::Restore, stale }
+            if stale.len() == 1 && stale[0].id == theorem && change.after == [0]
+    )));
+    assert_eq!(
+        repaired.snapshot.units[2].proof_of,
+        Some(ProofRelation::Reference {
+            label: "thm:result".into(),
+            theorem_id: theorem,
+        })
+    );
+}
+
+#[test]
+fn unreadable_tex_files_keep_unobserved_ids_pending_until_they_return() {
+    let root = "The root paragraph.\n\n\\include{chapter}\n";
+    let chapter = "A statement supplied by another file.";
+    let manuscript = Manuscript::new(&[("main.tex", root), ("chapter.tex", chapter)]);
+    let initial = initialize_tex(manuscript.result()).unwrap();
+    let root_id = initial.snapshot.units[0].id.clone().unwrap();
+    let chapter_id = initial.snapshot.units[1].id.clone().unwrap();
+
+    fs::remove_file(manuscript.0.join("chapter.tex")).unwrap();
+    let missing = reconcile_tex(&initial, scan_tex(manuscript.root(), "missing-input")).unwrap();
+    assert_eq!(missing.snapshot.units.len(), 1);
+    assert_eq!(missing.snapshot.units[0].id.as_ref(), Some(&root_id));
+    let procedure = &missing.history.last().unwrap().procedure;
+    assert!(procedure.changes.iter().any(|change| matches!(
+        &change.resolution,
+        Resolution::PendingDamage { stale, .. } if stale.len() == 1 && stale[0].id == chapter_id
+    )));
+
+    fs::remove_file(manuscript.root()).unwrap();
+    let unreadable =
+        reconcile_tex(&missing, scan_tex(manuscript.root(), "unreadable-root")).unwrap();
+    let procedure = &unreadable.history.last().unwrap().procedure;
+    assert!(unreadable.snapshot.units.is_empty());
+    assert!(procedure.damaged_regions.is_empty());
+    assert_eq!(
+        procedure.tex_scan.as_ref().unwrap().diagnostics[0].kind,
+        DiagnosticKind::Io
+    );
+    for id in [&root_id, &chapter_id] {
+        assert!(procedure.changes.iter().any(|change| matches!(
+            &change.resolution,
+            Resolution::PendingDamage { stale, .. } if stale.iter().any(|record| &record.id == id)
+        )));
+    }
+
+    fs::write(manuscript.root(), root).unwrap();
+    fs::write(manuscript.0.join("chapter.tex"), chapter).unwrap();
+    let repaired = reconcile_tex(&unreadable, scan_tex(manuscript.root(), "readable")).unwrap();
+    assert_eq!(repaired.snapshot.units[0].id.as_ref(), Some(&root_id));
+    assert_eq!(repaired.snapshot.units[1].id.as_ref(), Some(&chapter_id));
+}
+
+#[test]
+fn unknown_environment_and_commands_preserve_paragraph_bytes() {
+    let first = concat!(
+        "Before \\begin{packagewidget}[key=value]\n\n",
+        "A typesetting detail with { and $.\\end{packagewidget} after \\packagemacro{more}."
+    );
+    let root = format!("{first}\n\nNext.");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    assert!(result.clean);
+    assert!(result.damaged_regions.is_empty());
+    assert_eq!(result.diagnostics.len(), 2);
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == Severity::Info));
+    assert_eq!(result.snapshot.units.len(), 2);
+    assert!(!result.snapshot.units[0].is_damaged());
+    assert_eq!(fragments(&result.snapshot, 0), [("main.tex", first)]);
+    assert_eq!(fragments(&result.snapshot, 1), [("main.tex", "Next.")]);
+}
+
+#[test]
+fn iff_and_undeclared_if_commands_do_not_hide_text() {
+    let first = r"$P\iff Q$ and \(\iff\). A macro \ifcustom{here} still allows \input{tail}";
+    let root = format!("{first}\n\nNext.");
+    let result = Manuscript::new(&[("main.tex", &root), ("tail.tex", "the rest.")]).result();
+    assert!(result.clean);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].severity, Severity::Info);
+    assert_eq!(
+        &root[result.diagnostics[0].range.start..result.diagnostics[0].range.end],
+        r"\ifcustom"
+    );
+    assert_eq!(result.snapshot.units.len(), 2);
+    assert_eq!(
+        fragments(&result.snapshot, 0),
+        [
+            ("main.tex", first.strip_suffix(r"\input{tail}").unwrap()),
+            ("tail.tex", "the rest.")
+        ]
+    );
+    assert_eq!(fragments(&result.snapshot, 1), [("main.tex", "Next.")]);
+}
+
+#[test]
+fn declared_and_primitive_conditionals_skip_nested_branches() {
+    let first = concat!(
+        "Before \\newif\\ifdraft \\ifdraft \\ifmmode $P\\iff Q$\\fi ",
+        "\\input{missing}\\else \\input{also-missing}\\fi after."
+    );
+    let root = format!("{first}\n\nNext.");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    assert!(result.clean);
+    assert!(result.damaged_regions.is_empty());
+    assert_eq!(result.diagnostics.len(), 2);
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == Severity::Info));
+    assert_eq!(result.snapshot.units.len(), 2);
+    assert_eq!(fragments(&result.snapshot, 0), [("main.tex", first)]);
+}
+
+#[test]
+fn definitions_are_opaque_and_nonliteral_input_only_warns() {
+    let first = concat!(
+        "Before \\def\\demo#1{\\input{missing}\n\n\\end{document}} ",
+        "\\let\\demo=\\input \\newcommand{\\another}{\\input{missing}\n\n#a} after."
+    );
+    let second = r"Start \input{\jobname} end.";
+    let root = format!("\\documentclass{{article}}\n\\makeatletter\\makeatother\n\\begin{{document}}\n{first}\n\n{second}\n\\end{{document}}");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    assert!(!result.clean);
+    assert!(result.damaged_regions.is_empty());
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.severity)
+            .collect::<Vec<_>>(),
+        [
+            Severity::Info,
+            Severity::Info,
+            Severity::Info,
+            Severity::Info,
+            Severity::Info,
+            Severity::Warning
+        ]
+    );
+    assert_eq!(result.snapshot.units.len(), 2);
+    assert!(result.snapshot.units.iter().all(|unit| !unit.is_damaged()));
+    assert_eq!(fragments(&result.snapshot, 0), [("main.tex", first)]);
+    assert_eq!(fragments(&result.snapshot, 1), [("main.tex", second)]);
+}
+
+#[test]
+fn preamble_catcode_switches_keep_extended_command_names_whole() {
+    let root = concat!(
+        "\\documentclass{article}\n",
+        "\\makeatletter\\if@package{yes}\\makeatother\n",
+        "\\ExplSyntaxOn\\if_demo:N{yes}\\ExplSyntaxOff\n",
+        "\\begin{document}Body.\\end{document}"
+    );
+    let result = Manuscript::new(&[("main.tex", root)]).result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    assert_eq!(result.snapshot.units.len(), 1);
+    assert_eq!(fragments(&result.snapshot, 0), [("main.tex", "Body.")]);
+    let commands = result
+        .diagnostics
+        .iter()
+        .map(|diagnostic| &root[diagnostic.range.start..diagnostic.range.end])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        [
+            r"\makeatletter",
+            r"\if@package",
+            r"\makeatother",
+            r"\ExplSyntaxOn",
+            r"\if_demo:N",
+            r"\ExplSyntaxOff"
+        ]
+    );
+}
+
+#[test]
+fn verbatim_and_verb_cannot_close_a_theorem_or_split_its_bytes() {
+    let theorem = concat!(
+        "\\begin{theorem}Claim \\verb|}% \\end{theorem}| and more.\r\n",
+        "\\begin{verbatim}\r\n",
+        "\\end{theorem} % not a comment\r\n\r\n\\input{missing} } $\r\n",
+        "\\end{verbatim}\r\n",
+        "Real end.\\end{theorem}",
+    );
+    let root = format!("{theorem}\r\n\r\nNext.");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    assert!(result.clean);
+    assert!(result.damaged_regions.is_empty());
+    assert_eq!(result.diagnostics.len(), 2);
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == Severity::Info));
+    assert_eq!(result.snapshot.units.len(), 2);
+    assert_eq!(result.snapshot.units[0].kind, UnitKind::Theorem);
+    assert_eq!(fragments(&result.snapshot, 0), [("main.tex", theorem)]);
+    assert_eq!(fragments(&result.snapshot, 1), [("main.tex", "Next.")]);
+}
+
+#[test]
+fn unterminated_verbatim_damages_only_the_rest_of_its_file() {
+    let root = "Before.\n\n\\input{part}\n\nAfter.";
+    let part = "\\begin{verbatim}\r\nliteral \\end{verbatim}\r\n\\input{missing} 日本語";
+    let manuscript = Manuscript::new(&[("main.tex", root), ("part.tex", part)]);
+    let result = manuscript.result();
+    assert!(!result.clean);
+    let [diagnostic] = result.diagnostics.as_slice() else {
+        panic!("{:?}", result.diagnostics);
+    };
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!(diagnostic.kind, DiagnosticKind::Incomplete);
+    assert_eq!(diagnostic.path, manuscript.0.join("part.tex"));
+    assert_eq!(diagnostic.range, ByteRange { start: 0, end: 6 });
+    assert_eq!(result.damaged_regions.len(), 1);
+    assert_eq!(result.damaged_regions[0].diagnostic, 0);
+
+    assert_eq!(result.snapshot.units.len(), 3);
+    assert!(!result.snapshot.units[0].is_damaged());
+    assert_eq!(damage_text(&result, 1), [part]);
+    assert!(!result.snapshot.units[2].is_damaged());
+    assert_eq!(fragments(&result.snapshot, 2), [("main.tex", "After.")]);
+}
+
+#[test]
+fn floats_keep_tikz_and_literal_labels_in_one_unit() {
+    let picture = concat!(
+        "\\begin{tikzpicture}[scale=.5]\r\n",
+        "\\draw (0,0) -- (1,1);\r\n\r\n",
+        "\\node[anchor=east] at (0,0) {$x$};\\label{diagram}\r\n",
+        "\\end{tikzpicture}"
+    );
+    let cd = r"\begin{tikzcd} A \arrow[r] & B \end{tikzcd}";
+    for (name, diagram) in [
+        ("figure", picture),
+        ("figure*", cd),
+        ("table", cd),
+        ("table*", picture),
+    ] {
+        let float =
+            format!("\\begin{{{name}}}[ht]{diagram}\\caption{{図}}\\label{{float}}\\end{{{name}}}");
+        let root = format!("Lead.\n{float}\nTail.");
+        let result = Manuscript::new(&[("main.tex", &root)]).result();
+        assert!(result.clean);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let units = &result.snapshot.units;
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[1].kind, UnitKind::Figure);
+        let expected = if diagram == picture {
+            vec!["diagram", "float"]
+        } else {
+            vec!["float"]
+        };
+        assert_eq!(units[1].figure_labels().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            fragments(&result.snapshot, 1),
+            [("main.tex", float.as_str())]
+        );
+    }
+}
+
+#[test]
+fn opaque_syntax_in_a_diagram_cannot_close_it_or_expand_an_input() {
+    for name in ["tikzpicture", "tikzcd"] {
+        let figure = format!(
+            "\\begin{{figure}}\\begin{{{name}}}\n\
+             \\newif\\ifdraft\n\
+             \\ifdraft\\end{{{name}}}\\input{{missing}}\\label{{hidden}}\\fi\n\
+             \\def\\demo{{\\end{{figure}}\\input{{also-missing}}}}\n\
+             \\verb|\\end{{{name}}}|\\label{{visible}}\n\
+             \\end{{{name}}}\\end{{figure}}"
+        );
+        let root = format!("Before.\n{figure}\nNext.");
+        let result = Manuscript::new(&[("main.tex", &root)]).result();
+        assert!(result.clean, "{:?}", result.diagnostics);
+        assert!(result.damaged_regions.is_empty());
+        assert_eq!(result.diagnostics.len(), 4);
+        assert!(result
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity == Severity::Info));
+        assert_eq!(result.snapshot.units.len(), 3);
+        assert_eq!(fragments(&result.snapshot, 0), [("main.tex", "Before.")]);
+        assert_eq!(result.snapshot.units[1].kind, UnitKind::Figure);
+        assert_eq!(
+            result.snapshot.units[1].figure_labels().collect::<Vec<_>>(),
+            ["visible"]
+        );
+        assert_eq!(
+            fragments(&result.snapshot, 1),
+            [("main.tex", figure.as_str())]
+        );
+        assert_eq!(fragments(&result.snapshot, 2), [("main.tex", "Next.")]);
+    }
+}
+
+#[test]
+fn diagrams_inside_paragraphs_and_math_keep_blank_lines_and_input_fragments() {
+    let prefix =
+        r"Before $\begin{tikzcd}A\arrow[r]&B\end{tikzcd}$ then \[\begin{tikzpicture}[x=1pt]";
+    let included = "\n\\foreach \\point in {0,1} {\\draw (\\point,0) -- (\\point,1);}\n\n\\pgfextra{\\node {$x$};}";
+    let suffix =
+        r"\end{tikzpicture}\] and \begin{tikzpicture} \draw (0,0); \end{tikzpicture} after.";
+    let root = format!("{prefix}\\input{{diagram}}{suffix}\n\nNext.");
+    let result = Manuscript::new(&[("main.tex", &root), ("diagram.tex", included)]).result();
+    assert!(result.clean);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let units = &result.snapshot.units;
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].kind, UnitKind::Paragraph);
+    assert_eq!(
+        fragments(&result.snapshot, 0),
+        [
+            ("main.tex", prefix),
+            ("diagram.tex", included),
+            ("main.tex", suffix)
+        ]
+    );
+    assert_eq!(fragments(&result.snapshot, 1), [("main.tex", "Next.")]);
+}
+
+#[test]
+fn only_blank_line_separated_standalone_diagrams_are_figures() {
+    let picture = "\\begin{tikzpicture}\n\\tikzset{example/.style={red}}\n\n\\draw (0,0);\\label{fig:picture}\n\\end{tikzpicture}";
+    let cd = r"\begin{tikzcd} X \arrow[r] & Y \end{tikzcd}";
+    let center = format!("\\begin{{center}}\n% centered\n{picture}\n\\end{{center}}");
+    let center_with_text = format!("\\begin{{center}}Text. {cd}\\end{{center}}");
+    let center_with_two_diagrams = format!("\\begin{{center}}{picture}{cd}\\end{{center}}");
+    let joined = format!("Lead.\n{cd}");
+    let followed = format!("{picture}\nTrailing prose.");
+    let root = format!("Before.\n\n{picture}\n\n{cd}\n\n{center}\n\n{center_with_text}\n\n{center_with_two_diagrams}\n\n{joined}\n\n{followed}\n\nAfter.");
+    let result = Manuscript::new(&[("main.tex", &root)]).result();
+    assert!(result.clean);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let units = &result.snapshot.units;
+    let expected = [
+        (UnitKind::Paragraph, "Before."),
+        (UnitKind::Figure, picture),
+        (UnitKind::Figure, cd),
+        (UnitKind::Figure, center.as_str()),
+        (UnitKind::Paragraph, center_with_text.as_str()),
+        (UnitKind::Paragraph, center_with_two_diagrams.as_str()),
+        (UnitKind::Paragraph, joined.as_str()),
+        (UnitKind::Paragraph, followed.as_str()),
+        (UnitKind::Paragraph, "After."),
+    ];
+    assert_eq!(units.len(), expected.len());
+    for (index, (kind, bytes)) in expected.into_iter().enumerate() {
+        assert_eq!(units[index].kind, kind);
+        assert_eq!(fragments(&result.snapshot, index), [("main.tex", bytes)]);
+    }
+    assert_eq!(
+        units[1].figure_labels().collect::<Vec<_>>(),
+        ["fig:picture"]
+    );
+    assert_eq!(
+        units[3].figure_labels().collect::<Vec<_>>(),
+        ["fig:picture"]
+    );
+}
+
+#[test]
+fn display_math_respects_adjacent_paragraph_boundaries() {
+    use UnitKind::Paragraph;
+
+    let before = "前の段落。";
+    let after = "後の段落。";
+    for (open, close) in [
+        (r"\begin{align}", r"\end{align}"),
+        (r"\begin{align*}", r"\end{align*}"),
+        (r"\[", r"\]"),
+    ] {
+        let display = format!(
+            "{open}\r\n  x=y\r\n\r\n  \\iffalse{close}\\input{{missing}}\\fi\r\n  y=z\r\n{close}"
+        );
+        for left in ["\r\n", "\r\n\r\n"] {
+            for right in ["\r\n", "\r\n\r\n"] {
+                let root = format!("{before}{left}  {display}  {right}{after}");
+                let display_start = before.len() + left.len() + 2;
+                let display_end = display_start + display.len();
+                let after_start = display_end + 2 + right.len();
+                let snapshot = Manuscript::new(&[("main.tex", &root)]).scan();
+                let mut ranges = Vec::new();
+                let start = if left == "\r\n" {
+                    0
+                } else {
+                    ranges.push(ByteRange {
+                        start: 0,
+                        end: before.len(),
+                    });
+                    display_start
+                };
+                let end = if right == "\r\n" {
+                    root.len()
+                } else {
+                    display_end
+                };
+                ranges.push(ByteRange { start, end });
+                if right != "\r\n" {
+                    ranges.push(ByteRange {
+                        start: after_start,
+                        end: root.len(),
+                    });
+                }
+                assert_eq!(snapshot.units.len(), ranges.len(), "{root:?}");
+                for (unit, range) in snapshot.units.iter().zip(ranges) {
+                    assert_eq!(unit.kind, Paragraph);
+                    let [span] = unit.spans.as_slice() else {
+                        panic!("expected one span in {root:?}");
+                    };
+                    assert_eq!(snapshot.traversal[*span].range, range, "{root:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_diagrams_use_document_and_block_boundaries() {
+    use UnitKind::{Figure, Theorem};
+
+    let theorem = r"\begin{theorem}Claim.\end{theorem}";
+    let float = r"\begin{figure}\caption{Figure.}\end{figure}";
+    for name in ["tikzpicture", "tikzcd"] {
+        let diagram = format!(r"\begin{{{name}}}\label{{fig:diagram}}\end{{{name}}}");
+        let center = format!("\\begin{{center}}\n% centered\n{diagram}\n\\end{{center}}");
+        for content in [&diagram, &center] {
+            let wrapped = format!(r"\begin{{document}}{content}\end{{document}}");
+            let adjacent = format!("{theorem}{content}{float}");
+            for (root, expected) in [
+                (content.as_str(), vec![(Figure, content.as_str())]),
+                (wrapped.as_str(), vec![(Figure, content.as_str())]),
+                (
+                    adjacent.as_str(),
+                    vec![
+                        (Theorem, theorem),
+                        (Figure, content.as_str()),
+                        (Figure, float),
+                    ],
+                ),
+            ] {
+                let snapshot = Manuscript::new(&[("main.tex", root)]).scan();
+                assert_eq!(snapshot.units.len(), expected.len());
+                for (index, (kind, text)) in expected.into_iter().enumerate() {
+                    assert_eq!(snapshot.units[index].kind, kind, "{root}");
+                    assert_eq!(fragments(&snapshot, index), [("main.tex", text)]);
+                    if text == content {
+                        assert_eq!(
+                            snapshot.units[index].figure_labels().collect::<Vec<_>>(),
+                            ["fig:diagram"]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_diagram_inputs_keep_each_traversal_occurrence() {
+    let cd = r"\begin{tikzcd}A\arrow[r]&B\end{tikzcd}";
+    let root = concat!(
+        "前。\n\n",
+        "\\begin{center}\\input{diagram}\\end{center}\n\n",
+        "\\input{diagram}\n\n",
+        "\\[\\begin{tikzpicture}\\input{diagram}\\end{tikzpicture}\\]\n\n",
+        "後。"
+    );
+    let snapshot = Manuscript::new(&[("main.tex", root), ("diagram.tex", cd)]).scan();
+    assert_eq!(snapshot.sources.len(), 2);
+    let expected: [(UnitKind, &[(&str, &str)]); 5] = [
+        (UnitKind::Paragraph, &[("main.tex", "前。")]),
+        (
+            UnitKind::Figure,
+            &[
+                ("main.tex", r"\begin{center}"),
+                ("diagram.tex", cd),
+                ("main.tex", r"\end{center}"),
+            ],
+        ),
+        (UnitKind::Figure, &[("diagram.tex", cd)]),
+        (
+            UnitKind::Paragraph,
+            &[
+                ("main.tex", r"\[\begin{tikzpicture}"),
+                ("diagram.tex", cd),
+                ("main.tex", r"\end{tikzpicture}\]"),
+            ],
+        ),
+        (UnitKind::Paragraph, &[("main.tex", "後。")]),
+    ];
+    assert_eq!(snapshot.units.len(), expected.len());
+    for (index, (kind, spans)) in expected.into_iter().enumerate() {
+        assert_eq!(snapshot.units[index].kind, kind);
+        assert_eq!(fragments(&snapshot, index), spans);
+    }
+    let occurrences = [1, 2, 3].map(|unit| {
+        *snapshot.units[unit]
+            .spans
+            .iter()
+            .find(|&&index| snapshot.traversal[index].source_path == "diagram.tex")
+            .unwrap()
+    });
+    assert!(occurrences[0] < occurrences[1] && occurrences[1] < occurrences[2]);
+    for index in occurrences {
+        assert_eq!(
+            snapshot.traversal[index].range,
+            ByteRange {
+                start: 0,
+                end: cd.len()
+            }
+        );
+    }
+}
+
+#[test]
+fn malformed_display_math_recovers_at_the_next_heading() {
+    for open in [r"\begin{align}", r"\begin{align*}", r"\["] {
+        let diagram = r"\begin{tikzcd}A\arrow[r]&B\end{tikzcd}";
+        let broken = format!("{open}x=y");
+        let root = format!("前。\n\n{broken}\n\n\\section{{Next}}\n{diagram}\n\n後。");
+        let result = Manuscript::new(&[("main.tex", &root)]).result();
+        let snapshot = &result.snapshot;
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.kind, DiagnosticKind::Incomplete);
+        let start = "前。\n\n".len();
+        let command = if open == r"\[" { open } else { r"\begin" };
+        assert_eq!(
+            diagnostic.range,
+            ByteRange {
+                start,
+                end: start + command.len()
+            }
+        );
+        assert_eq!(snapshot.units.len(), 4);
+        assert_eq!(fragments(snapshot, 0), [("main.tex", "前。")]);
+        assert_eq!(fragments(snapshot, 1), [("main.tex", broken.as_str())]);
+        assert_eq!(damage_text(&result, 1), [format!("{broken}\n\n")]);
+        assert_eq!(snapshot.units[2].kind, UnitKind::Figure);
+        assert_eq!(fragments(snapshot, 2), [("main.tex", diagram)]);
+        assert_eq!(fragments(snapshot, 3), [("main.tex", "後。")]);
+        for index in [0, 2, 3] {
+            assert!(!snapshot.units[index].is_damaged());
+        }
+    }
+}
+
+#[test]
+fn unclosed_diagrams_recover_at_the_enclosing_environment_end() {
+    let proof = r"\begin{proof}Argument.\end{proof}";
+    for name in ["tikzpicture", "tikzcd"] {
+        let broken = format!("\\begin{{{name}}}図\n\n");
+        for (open, close, kind) in [
+            (r"\begin{figure}", r"\end{figure}", UnitKind::Figure),
+            (r"\begin{align*}", r"\end{align*}", UnitKind::Paragraph),
+            (
+                r"\[\begin{aligned}",
+                r"\end{aligned}\]",
+                UnitKind::Paragraph,
+            ),
+        ] {
+            let enclosing = format!("{open}{broken}{close}");
+            let root = format!("{enclosing}{proof}\n後。");
+            let result = Manuscript::new(&[("main.tex", &root)]).result();
+            let snapshot = &result.snapshot;
+            assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+            assert_eq!(result.diagnostics[0].kind, DiagnosticKind::Incomplete);
+            assert_eq!(snapshot.units.len(), 3);
+            assert_eq!(snapshot.units[0].kind, kind);
+            assert_eq!(fragments(snapshot, 0), [("main.tex", enclosing.as_str())]);
+            assert_eq!(damage_text(&result, 0), [broken.as_str()]);
+            assert_eq!(snapshot.units[1].kind, UnitKind::Proof);
+            assert_eq!(fragments(snapshot, 1), [("main.tex", proof)]);
+            assert_eq!(fragments(snapshot, 2), [("main.tex", "後。")]);
+            assert!(!snapshot.units[1].is_damaged());
+            assert!(!snapshot.units[2].is_damaged());
+        }
+    }
+}
+
+#[test]
+fn ams_paper_fixture_preserves_unit_kinds_and_exact_physical_bytes() {
+    let files = [
+        ("main.tex", include_str!("../fixtures/tex-paper/main.tex")),
+        (
+            "identities.tex",
+            include_str!("../fixtures/tex-paper/identities.tex"),
+        ),
+        (
+            "results.tex",
+            include_str!("../fixtures/tex-paper/results.tex"),
+        ),
+    ];
+    let result = Manuscript::new(&files).result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    assert!(result.damaged_regions.is_empty());
+    let snapshot = &result.snapshot;
+    assert_eq!(snapshot.sources.len(), files.len());
+    for (source, (path, text)) in snapshot.sources.iter().zip(files) {
+        assert_eq!(source.path, path);
+        assert_eq!(source.original_text, text);
+    }
+    use UnitKind::{Figure, Paragraph, Proof, Theorem};
+    let expected = [
+        (0, Paragraph, r"\begin{abstract}", r"\end{abstract}"),
+        (0, Paragraph, "Write ", "This tail is still prose."),
+        (1, Paragraph, "\\[\n  f(x)=x", "g(y)=y\n$$"),
+        (1, Paragraph, "\\[\n  (g", "\\]"),
+        (
+            1,
+            Paragraph,
+            "Several displays",
+            "All the displays above belong here.",
+        ),
+        (
+            1,
+            Paragraph,
+            "The construction",
+            "This sentence stays with the list.",
+        ),
+        (2, Theorem, r"\begin{claim}", r"\end{claim}"),
+        (2, Proof, r"\begin{proof}", r"\end{proof}"),
+        (
+            2,
+            Paragraph,
+            "This paragraph contains",
+            "The diagram commutes.",
+        ),
+        (2, Figure, r"\begin{table}", r"\end{table}"),
+        (2, Figure, r"\begin{figure}", r"\end{figure}"),
+        (
+            0,
+            Paragraph,
+            r"\bibliography{references}",
+            r"\bibliography{references}",
+        ),
+        (
+            0,
+            Paragraph,
+            r"\begin{thebibliography}",
+            r"\end{thebibliography}",
+        ),
+    ];
+    assert_eq!(snapshot.units.len(), expected.len());
+    for (index, (file, kind, first, last)) in expected.into_iter().enumerate() {
+        let (path, text) = files[file];
+        let start = text.find(first).unwrap();
+        let end = start + text[start..].find(last).unwrap() + last.len();
+        assert_eq!(snapshot.units[index].kind, kind);
+        assert!(!snapshot.units[index].is_damaged());
+        assert_eq!(fragments(snapshot, index), [(path, &text[start..end])]);
+    }
+    assert_eq!(
+        snapshot.units[6].theorem_labels().collect::<Vec<_>>(),
+        ["cl:composition"]
+    );
+    assert_eq!(
+        snapshot.units[7].proof_hints().unwrap().adjacent_theorem,
+        Some(6)
+    );
+    assert_eq!(
+        snapshot.units[9].figure_labels().collect::<Vec<_>>(),
+        ["tab:objects"]
+    );
+    assert_eq!(
+        snapshot.units[10].figure_labels().collect::<Vec<_>>(),
+        ["fig:square"]
+    );
+}
+
+#[test]
+fn nested_claim_and_proof_keep_the_outer_range_and_adjacency() {
+    let claim = r"\begin{claim}[A café \label{claim:x}]Statement.\end{claim}";
+    let proof = r"\begin{proof}[Proof of Claim 1]Argument.\label{proof:x}\end{proof}";
+    let body = format!(
+        "\\begin{{proof}}Intro.\n{claim}\n% Between them\n\n{proof}\nConclusion.\\end{{proof}}"
+    );
+    let root = format!("\\newtheorem{{claim}}{{Claim}}\n{body}");
+    let manuscript = Manuscript::new(&[("main.tex", &root)]);
+    let result = manuscript.result();
+    assert!(result.clean, "{:?}", result.diagnostics);
+    assert_eq!(result.snapshot.units.len(), 1);
+    assert_eq!(
+        fragments(&result.snapshot, 0),
+        [("main.tex", body.as_str())]
+    );
+    let unit = &result.snapshot.units[0];
+    assert_eq!(unit.kind, UnitKind::Proof);
+    let [claim_block, proof_block] = unit.nested_blocks.as_slice() else {
+        panic!("expected a claim and its sibling proof");
+    };
+    assert_eq!(claim_block.environment, "claim");
+    assert_eq!(claim_block.kind, tojihimo::NestedBlockKind::Theorem);
+    assert_eq!(
+        claim_block.title.as_deref(),
+        Some(r"A café \label{claim:x}")
+    );
+    assert_eq!(claim_block.labels, ["claim:x"]);
+    assert_eq!(claim_block.adjacent_proof, Some(1));
+    assert_eq!(proof_block.environment, "proof");
+    assert_eq!(proof_block.kind, tojihimo::NestedBlockKind::Proof);
+    assert_eq!(proof_block.title.as_deref(), Some("Proof of Claim 1"));
+    assert_eq!(proof_block.labels, ["proof:x"]);
+    assert_eq!(proof_block.adjacent_proof, None);
+    for (block, text) in [(claim_block, claim), (proof_block, proof)] {
+        let start = root.find(text).unwrap();
+        assert_eq!(
+            block.fragments,
+            [tojihimo::NestedFragment {
+                span_index: 0,
+                source_path: "main.tex".into(),
+                range: ByteRange {
+                    start,
+                    end: start + text.len()
+                },
+            }]
+        );
+        assert!(block.children.is_empty());
+    }
+
+    let preview = tojihimo::tex::preview_tex(manuscript.root(), "preview");
+    assert_eq!(preview.cards.len(), 1);
+    assert_eq!(preview.cards[0].text, body);
+    assert_eq!(preview.cards[0].nested_blocks, unit.nested_blocks);
+
+    let map = initialize_tex(result).unwrap();
+    let snapshot = &map.snapshot;
+    let owner_id = snapshot.units[0].id.as_ref();
+    assert!(owner_id.is_some());
+    for (label, path) in [("claim:x", vec![0]), ("proof:x", vec![1])] {
+        let target = snapshot.resolve_label(label).unwrap();
+        assert_eq!(target.id, owner_id);
+        assert_eq!(target.unit_index, 0);
+        assert_eq!(target.block_path, path);
+    }
+    let matches = snapshot
+        .lookup(
+            "main.tex",
+            &ByteRange {
+                start: root.find(claim).unwrap(),
+                end: root.find(claim).unwrap(),
+            },
+            tojihimo::LookupOrder::ExpandedDocument,
+        )
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, owner_id);
+    assert_eq!(matches[0].nested_blocks, snapshot.units[0].nested_blocks);
+    assert_eq!(matches[0].unit_span_index, 0);
+    let lookup = serde_json::to_value(&matches[0]).unwrap();
+    let preview = serde_json::to_value(&preview.cards[0]).unwrap();
+    assert_eq!(lookup["kind"], "proof");
+    assert_eq!(lookup["nested_blocks"], preview["nested_blocks"]);
+    assert_eq!(lookup["nested_blocks"][0]["adjacent_proof"], 1);
+    let notes = snapshot.proof_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].unit, 0);
+    assert_eq!(
+        notes[0].kind,
+        tojihimo::ProofNoteKind::ProofWithoutResolvedTheorem
+    );
+
+    let round_trip: SourceMap =
+        serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
+    assert_eq!(round_trip, map);
+    round_trip.validate().unwrap();
+
+    let mut invalid = map.snapshot.clone();
+    invalid.units[0].nested_blocks[0].fragments[0].range.start = 0;
+    assert!(invalid.validate().unwrap_err().contains("nested_blocks"));
+    let mut invalid = map.snapshot.clone();
+    invalid.units[0].nested_blocks[0].fragments[0].range.start = root.find('é').unwrap() + 1;
+    assert!(invalid.validate().unwrap_err().contains("nested_blocks"));
+    let mut invalid = map.snapshot.clone();
+    invalid.units[0].nested_blocks[0].adjacent_proof = Some(0);
+    assert!(invalid.validate().unwrap_err().contains("nested_blocks"));
+}
+
+#[test]
+fn nested_remark_and_two_levels_of_nesting_preserve_label_ownership() {
+    let remark = r"\begin{remark}[Context]\label{rem:r}\begin{lemma}\label{lem:l}Detail.\end{lemma}\end{remark}";
+    let root = format!(
+        "\\begin{{theorem}}\\label{{thm:t}}{remark} Text.\\begin{{proof}}More.\\end{{proof}}\\end{{theorem}}"
+    );
+    let snapshot = Manuscript::new(&[("main.tex", &root)]).scan();
+    let unit = &snapshot.units[0];
+    assert_eq!(snapshot.units.len(), 1);
+    assert_eq!(fragments(&snapshot, 0), [("main.tex", root.as_str())]);
+    assert_eq!(unit.theorem_labels().collect::<Vec<_>>(), ["thm:t"]);
+    let remark_block = unit.nested_block(&[0]).unwrap();
+    assert_eq!(remark_block.environment, "remark");
+    assert_eq!(remark_block.title.as_deref(), Some("Context"));
+    assert_eq!(remark_block.labels, ["rem:r"]);
+    assert_eq!(remark_block.adjacent_proof, None);
+    let detail = unit.nested_block(&[0, 0]).unwrap();
+    assert_eq!(detail.environment, "lemma");
+    assert_eq!(detail.title, None);
+    assert_eq!(detail.labels, ["lem:l"]);
+    let range = &detail.fragments[0].range;
+    assert_eq!(
+        &root[range.start..range.end],
+        r"\begin{lemma}\label{lem:l}Detail.\end{lemma}"
+    );
+    assert_eq!(unit.nested_block(&[1]).unwrap().environment, "proof");
+    assert_eq!(snapshot.resolve_label("lem:l").unwrap().block_path, [0, 0]);
+}
+
+#[test]
+fn top_level_proof_references_a_nested_claim_after_reconciliation() {
+    let root = concat!(
+        "\\newtheorem{claim}{Claim}\n",
+        "\\begin{proof}Outline.\\begin{claim}\\label{claim:x}Statement.\\end{claim}",
+        " Long concluding argument.\\end{proof}\n",
+        "\\begin{proof}[Proof of \\ref{claim:x}]Argument.\\end{proof}",
+    );
+    let manuscript = Manuscript::new(&[("main.tex", root)]);
+    let result = scan_tex(manuscript.root(), "draft");
+    assert_eq!(
+        result.proof_relations()[1],
+        Some(ScannedProofRelation::NestedReference {
+            label: "claim:x".into(),
+            unit: 0,
+            block_path: vec![0],
+        }),
+    );
+    let base = initialize_tex(result).unwrap();
+    let outer_id = base.snapshot.units[0].id.clone().unwrap();
+    let proof_id = base.snapshot.units[1].id.clone();
+    let expect_reference = |map: &SourceMap| {
+        assert_eq!(
+            map.snapshot.units[1].proof_of,
+            Some(ProofRelation::NestedReference {
+                label: "claim:x".into(),
+                unit_id: outer_id.clone(),
+                block_path: vec![0],
+            }),
+        );
+        assert_eq!(
+            map.snapshot
+                .proof_notes()
+                .iter()
+                .map(|note| note.unit)
+                .collect::<Vec<_>>(),
+            [0]
+        );
+    };
+    expect_reference(&base);
+
+    let edited = root.replace(r"\begin{claim}", r"\begin{claim}[Named]");
+    fs::write(manuscript.root(), &edited).unwrap();
+    let updated = reconcile_tex(&base, scan_tex(manuscript.root(), "edited")).unwrap();
+    assert_eq!(updated.snapshot.units[0].id.as_ref(), Some(&outer_id));
+    assert_eq!(updated.snapshot.units[1].id, proof_id);
+    assert_ne!(
+        updated.snapshot.units[0].content_hash,
+        base.snapshot.units[0].content_hash
+    );
+    assert_eq!(
+        updated.snapshot.units[0].nested_blocks[0].title.as_deref(),
+        Some("Named")
+    );
+    assert_eq!(base.snapshot.units[0].nested_blocks[0].title, None);
+    expect_reference(&updated);
+    let round_trip: SourceMap =
+        serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
+    assert_eq!(round_trip, updated);
+    round_trip.validate().unwrap();
+
+    let mut invalid = updated.snapshot.clone();
+    let Some(ProofRelation::NestedReference { block_path, .. }) = &mut invalid.units[1].proof_of
+    else {
+        unreachable!()
+    };
+    block_path.push(0);
+    assert!(invalid.validate().unwrap_err().contains("proof_of"));
+}
+
+#[test]
+fn nested_block_fragments_preserve_repeated_input_occurrences() {
+    let first = r"\begin{lemma}[Avec é]Start.";
+    let last = r"End.\end{lemma}";
+    let root =
+        format!("\\begin{{proof}}{first}\\input{{piece}}\\input{{piece}}{last}\\end{{proof}}");
+    let piece = r"\label{lem:repeat}Next.";
+    let manuscript = Manuscript::new(&[("main.tex", &root), ("piece.tex", piece)]);
+    let snapshot = manuscript.scan();
+    let block = &snapshot.units[0].nested_blocks[0];
+    let start = root.find(first).unwrap();
+    let end = root.find(last).unwrap();
+    assert_eq!(snapshot.units.len(), 1);
+    assert_eq!(block.labels, ["lem:repeat", "lem:repeat"]);
+    assert_eq!(
+        block.fragments,
+        [
+            (0, "main.tex", start, start + first.len()),
+            (1, "piece.tex", 0, piece.len()),
+            (2, "piece.tex", 0, piece.len()),
+            (3, "main.tex", end, end + last.len()),
+        ]
+        .map(|(span_index, path, start, end)| tojihimo::NestedFragment {
+            span_index,
+            source_path: path.into(),
+            range: ByteRange { start, end },
+        })
+    );
+    assert!(snapshot.resolve_label("lem:repeat").is_none());
+    assert_eq!(snapshot.label_targets("lem:repeat").len(), 2);
+    let mut invalid = snapshot.clone();
+    invalid.units[0].nested_blocks[0].fragments[2].span_index = 1;
+    assert!(invalid.validate().unwrap_err().contains("nested_blocks"));
+}
+
+#[test]
+fn ambiguous_nested_claim_references_keep_the_owner_as_evidence() {
+    let root = concat!(
+        "\\begin{proof}",
+        "\\begin{lemma}\\input{label}\\input{label}\\end{lemma}",
+        "\\begin{lemma}\\label{both:a}\\end{lemma}",
+        "\\begin{lemma}\\label{both:b}\\end{lemma}",
+        "\\end{proof}\n",
+        "\\begin{proof}[\\cref{repeated,missing}]A.\\end{proof}\n",
+        "\\begin{proof}[\\cref{both:a,both:b}]B.\\end{proof}",
+    );
+    let manuscript = Manuscript::new(&[("main.tex", root), ("label.tex", r"\label{repeated}")]);
+    let scan = manuscript.result();
+    assert!(scan.clean);
+    let hints = scan.proof_relations();
+    let map = initialize_tex(scan).unwrap();
+    for (index, keys) in [(1, ["repeated", "missing"]), (2, ["both:a", "both:b"])] {
+        let ref_keys: Vec<_> = keys.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            hints[index],
+            Some(ScannedProofRelation::Unresolved {
+                ref_keys: ref_keys.clone(),
+                candidate_theorems: vec![0],
+            })
+        );
+        assert_eq!(
+            map.snapshot.units[index].proof_of,
+            Some(ProofRelation::Unresolved {
+                ref_keys,
+                candidate_theorems: vec![0]
+            }),
+        );
+    }
+}
+
+#[test]
+fn unclosed_inner_environment_warns_and_keeps_the_outer_identity_pending() {
+    let claim = r"\begin{lemma}\label{lem:l}Statement.\end{lemma}";
+    let outer = format!("\\begin{{proof}}Intro. {claim} End.\\end{{proof}}");
+    let root = format!("{outer}\n\nFollowing paragraph.");
+    let manuscript = Manuscript::new(&[("main.tex", &root)]);
+    let base = initialize_tex(scan_tex(manuscript.root(), "before")).unwrap();
+    let broken = root.replace(r"\end{lemma}", "");
+    fs::write(manuscript.root(), &broken).unwrap();
+    let scan = scan_tex(manuscript.root(), "broken");
+    let [diagnostic] = scan.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {:?}", scan.diagnostics);
+    };
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!(diagnostic.kind, DiagnosticKind::Incomplete);
+    assert_eq!(
+        diagnostic.range.start,
+        broken.find(r"\begin{lemma}").unwrap()
+    );
+    assert_eq!(scan.snapshot.units.len(), 2);
+    assert!(scan.snapshot.units[0].nested_blocks.is_empty());
+    assert!(scan.snapshot.units[0].is_damaged());
+    assert!(!scan.snapshot.units[1].is_damaged());
+    assert_eq!(
+        fragments(&scan.snapshot, 0),
+        [("main.tex", broken.split_once("\n\n").unwrap().0)]
+    );
+    assert_eq!(
+        damage_text(&scan, 0),
+        [r"\begin{lemma}\label{lem:l}Statement. End."]
+    );
+
+    let pending = reconcile_tex(&base, scan).unwrap();
+    assert!(pending.snapshot.units[0].id.is_none());
+    assert_eq!(pending.snapshot.units[1].id, base.snapshot.units[1].id);
+    assert!(pending
+        .latest_procedure()
+        .unwrap()
+        .changes
+        .iter()
+        .any(|change| {
+            matches!(&change.resolution, Resolution::PendingDamage { stale, .. }
+            if stale.iter().any(|old| Some(&old.id) == base.snapshot.units[0].id.as_ref()))
+        }));
+    fs::write(manuscript.root(), &root).unwrap();
+    let repaired = reconcile_tex(&pending, scan_tex(manuscript.root(), "repaired")).unwrap();
+    assert_eq!(repaired.snapshot.units[0].id, base.snapshot.units[0].id);
+    assert_eq!(
+        repaired.snapshot.units[0].nested_blocks,
+        base.snapshot.units[0].nested_blocks
+    );
+}
+
+#[test]
+fn deep_nested_blocks_round_trip_through_v2_json() {
+    let depth = 100;
+    let root = format!(
+        "\\begin{{proof}}{}\\label{{deep:last}}{}\\end{{proof}}",
+        r"\begin{remark}".repeat(depth),
+        r"\end{remark}".repeat(depth),
+    );
+    let manuscript = Manuscript::new(&[("main.tex", &root)]);
+    let map = initialize_tex(manuscript.result()).unwrap();
+    let wire = serde_json::to_value(&map).unwrap();
+    let records = wire["snapshot"]["units"][0]["nested_blocks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(records.len(), depth);
+    for (depth, record) in records.iter().enumerate() {
+        assert_eq!(record["depth"], depth);
+    }
+    assert_eq!(
+        map.snapshot.resolve_label("deep:last").unwrap().block_path,
+        vec![0; depth]
+    );
+
+    let round_trip: SourceMap = serde_json::from_str(&wire.to_string()).unwrap();
+    assert_eq!(round_trip, map);
+    round_trip.validate().unwrap();
+
+    let mut invalid = wire;
+    invalid["snapshot"]["units"][0]["nested_blocks"][1]["depth"] = 3.into();
+    assert!(serde_json::from_value::<SourceMap>(invalid)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid nested block depth"));
+}

@@ -1,0 +1,32 @@
+\documentclass[11pt]{amsart}
+\usepackage{amsthm,amsmath,graphicx,hyperref,tikz-cd}
+\usetikzlibrary{arrows.meta}
+\newtheorem{claim}{Claim}
+\begin{document}
+\begin{abstract}
+We compare two presentations of the same map.
+
+The comparison uses a square and a small table.
+\end{abstract}
+
+\section*{Introduction}\label{sec:intro}
+Write \(f\colon X\to Y\) and $g\colon Y\to Z$. We%
+ compare the \emph{two} maps in \textbf{bold text}\footnote{See \cite{knuth}.}.
+See \ref{cl:composition}, \eqref{eq:sum}, and \cref{fig:square}.
+Sources are at \url{https://example.org/a%20b#notes} and
+\href{https://example.org/a%20b#examples}{the example archive}.
+A short line\\and a line break with space\\[2pt]end here.
+Literal braces and percent: \verb|{ } % \end{document}|. This tail is still prose.
+
+\input{identities}
+
+\input{results}
+
+\bibliography{references}
+
+\begin{thebibliography}{9}
+\bibitem{knuth} Donald E. Knuth, \emph{The TeXbook}, 1984.
+
+\bibitem{lamport} Leslie Lamport, \emph{LaTeX}, 1994.
+\end{thebibliography}
+\end{document}
