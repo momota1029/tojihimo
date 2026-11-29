@@ -90,6 +90,11 @@ impl Unit {
             UnitKind::Figure => self
                 .figure_labels()
                 .for_each(|key| visit(key, self.kind, &[])),
+            UnitKind::Heading => self
+                .heading
+                .iter()
+                .flat_map(|heading| &heading.labels)
+                .for_each(|key| visit(key, self.kind, &[])),
             _ => {}
         }
         visit_blocks(&self.nested_blocks, &mut Vec::new(), &mut visit);
@@ -137,7 +142,7 @@ pub(crate) fn validate_nested_blocks(
     let last_index = unit.spans.len() - 1;
     let last = &traversal[unit.spans[last_index]];
     let bounds = (0, first.range.start)..(last_index, last.range.end);
-    unit.kind != UnitKind::Paragraph
+    !matches!(unit.kind, UnitKind::Paragraph | UnitKind::Heading)
         && validate_siblings(&unit.nested_blocks, &bounds, 0, unit, traversal, sources)
 }
 

@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::{PermanentId, ProofNote, ProofNoteKind, ProofRelation, Snapshot, Unit, UnitKind};
+use crate::{
+    PermanentId, ProofNote, ProofNoteKind, ProofRelation, Snapshot, TheoremSectionEvidence, Unit,
+    UnitKind,
+};
 
 impl Snapshot {
     /// Produce informational proof-link notes for a change procedure's target snapshot.
@@ -23,7 +26,7 @@ impl Snapshot {
                         }
                     }
                 }
-                UnitKind::Paragraph | UnitKind::Figure => {}
+                UnitKind::Paragraph | UnitKind::Figure | UnitKind::Heading => {}
             }
         }
 
@@ -50,6 +53,7 @@ impl Snapshot {
                 adjacent,
                 nearby_candidates: nearby,
                 recorded_candidates: recorded,
+                theorem_sections: Vec::new(),
             })
         });
         let proof_notes = unresolved_proofs.iter().map(|&index| {
@@ -58,13 +62,29 @@ impl Snapshot {
                 .iter()
                 .copied()
                 .find(|&theorem| self.adjacent_units(theorem, index));
+            let recorded = recorded_theorems(&self.units[index]);
+            let theorem_sections = nearby
+                .iter()
+                .chain(recorded)
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|unit| {
+                    let path = &self.units.get(unit)?.section_path;
+                    (!path.is_empty()).then(|| TheoremSectionEvidence {
+                        unit,
+                        section_path: path.clone(),
+                    })
+                })
+                .collect();
             ProofNote {
                 kind: ProofNoteKind::ProofWithoutResolvedTheorem,
                 unit: index,
                 ref_keys: self.proof_ref_keys([index]),
                 adjacent,
                 nearby_candidates: nearby,
-                recorded_candidates: recorded_theorems(&self.units[index]).to_vec(),
+                recorded_candidates: recorded.to_vec(),
+                theorem_sections,
             }
         });
 

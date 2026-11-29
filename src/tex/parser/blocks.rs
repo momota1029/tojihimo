@@ -222,13 +222,16 @@ impl Parser {
             UnitKind::Figure => {
                 annotations.insert(FIGURE_LABELS.into(), json!(block.labels));
             }
-            UnitKind::Paragraph => unreachable!("paragraphs do not have a block"),
+            UnitKind::Paragraph | UnitKind::Heading => {
+                unreachable!("paragraphs and headings do not have a block")
+            }
         }
         self.units.push(ScannedUnit {
             kind: block.kind,
             tokens: block.start..end,
             annotations,
             nested_blocks,
+            heading: None,
         });
     }
 }

@@ -7,13 +7,14 @@ use serde::{Deserialize, Serialize};
 use tojihimo::publication::{publish_confirmed, publish_map, PublishedPair};
 use tojihimo::reconciliation::{initialize_tex, reconcile_tex};
 use tojihimo::tex::{preview_tex, scan_tex, DiagnosticKind, TexDiagnostic};
-use tojihimo::{ByteRange, LookupOrder, SourceMap};
+use tojihimo::{ByteRange, LookupOrder, SectionEntry, Snapshot, SourceMap};
 
 const USAGE: &str = "Usage:
   tojihimo init ROOT VERSION OUTPUT
   tojihimo update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
   tojihimo preview ROOT VERSION
   tojihimo lookup MAP SOURCE START END [file|document]
+  tojihimo outline MAP [--units]
 
 OUTPUT is one JSON file containing the source map and change procedure.
 Update publishes pending identities and unresolved candidates. With --strict,
@@ -80,8 +81,84 @@ fn run(args: &[OsString]) -> CliResult<()> {
             };
             print_json(&map.snapshot.lookup(utf8(source)?, &range, order)?)
         }
+        (Some("outline"), [map]) => outline(Path::new(map), false),
+        (Some("outline"), [map, flag]) if flag == "--units" => outline(Path::new(map), true),
+        (Some("outline"), [flag, map]) if flag == "--units" => outline(Path::new(map), true),
         _ => Err(USAGE.into()),
     }
+}
+
+fn outline(path: &Path, show_units: bool) -> CliResult<()> {
+    let map = read_map(path)?;
+    let snapshot = &map.snapshot;
+    let mut output = io::stdout().lock();
+    write_outline(
+        &mut output,
+        snapshot,
+        &snapshot.section_tree(),
+        0,
+        show_units,
+    )?;
+    Ok(())
+}
+
+fn write_outline(
+    output: &mut impl Write,
+    snapshot: &Snapshot,
+    entries: &[SectionEntry],
+    depth: usize,
+    show_units: bool,
+) -> io::Result<()> {
+    let indent = "  ".repeat(depth);
+    for entry in entries {
+        let unit_id = |index: usize| {
+            snapshot.units[index].id.as_ref().map_or_else(
+                || format!("pending unit {index}"),
+                |id| id.as_str().to_owned(),
+            )
+        };
+        match entry {
+            SectionEntry::Heading {
+                unit_index,
+                in_appendix,
+                children,
+            } => {
+                let heading = snapshot.units[*unit_index].heading.as_ref().unwrap();
+                let title = heading.title.as_deref().map_or_else(
+                    || "<incomplete title>".into(),
+                    |title| title.split_whitespace().collect::<Vec<_>>().join(" "),
+                );
+                let id = unit_id(*unit_index);
+                let command = heading.level.command();
+                let star = if heading.starred { "*" } else { "" };
+                let appendix = if *in_appendix { " [appendix]" } else { "" };
+                let count = outline_unit_count(children);
+                let unit_word = if count == 1 { "unit" } else { "units" };
+                writeln!(
+                    output,
+                    "{indent}{command}{star} {title} [{id}]{appendix} ({count} {unit_word})"
+                )?;
+                write_outline(output, snapshot, children, depth + 1, show_units)?;
+            }
+            SectionEntry::Unit { unit_index } if show_units => {
+                writeln!(output, "{indent}{}", unit_id(*unit_index))?;
+            }
+            SectionEntry::Unit { .. } => {}
+            SectionEntry::Appendix { .. } => writeln!(output, "{indent}\\appendix")?,
+        }
+    }
+    Ok(())
+}
+
+fn outline_unit_count(entries: &[SectionEntry]) -> usize {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            SectionEntry::Heading { children, .. } => 1 + outline_unit_count(children),
+            SectionEntry::Unit { .. } => 1,
+            SectionEntry::Appendix { .. } => 0,
+        })
+        .sum()
 }
 
 fn utf8(value: &OsStr) -> CliResult<&str> {

@@ -235,7 +235,7 @@ impl Parser {
         self.skip_trivia()?;
         match self.input.peek() {
             Some(open) if open.kind == Kind::OpenBrace => {
-                self.delimited_argument(open, Kind::CloseBrace, false)?;
+                self.delimited_argument(open, Kind::CloseBrace, false, false)?;
                 Ok(())
             }
             _ => Err(self.incomplete(site, "expected a braced replacement text")),
@@ -246,7 +246,7 @@ impl Parser {
         while let Some(token) = self.input.peek_local() {
             match token.kind {
                 Kind::OpenBrace => {
-                    self.delimited_argument(token, Kind::CloseBrace, false)?;
+                    self.delimited_argument(token, Kind::CloseBrace, false, false)?;
                     break;
                 }
                 Kind::LineEnd { blank: true } => break,

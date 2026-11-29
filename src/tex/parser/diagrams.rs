@@ -91,6 +91,7 @@ impl Parser {
                     tokens,
                     annotations: BTreeMap::from([(FIGURE_LABELS.into(), json!(diagram.keys))]),
                     nested_blocks: Vec::new(),
+                    heading: None,
                 });
             }
         }

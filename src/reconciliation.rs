@@ -55,6 +55,7 @@ fn initialize_prepared(scan: scan::PreparedScan) -> Result<SourceMap, String> {
             traversal: Vec::new(),
             units: Vec::new(),
             merge_successors: Vec::new(),
+            appendix_markers: Vec::new(),
         },
     };
     update(&baseline, scan, true)
@@ -145,6 +146,7 @@ fn update(
                 old,
                 new,
                 rationale,
+                section_hint,
             } => {
                 let origin = origins[old];
                 let prior = origin.unit();
@@ -154,7 +156,12 @@ fn update(
                 inherit(prior, &mut target.units[new]);
                 continuations[old] = Some(new);
                 let (kind, reason) = match (moved, edited) {
-                    (false, false) if origin.snapshot.version == base.version => continue,
+                    (false, false) if origin.snapshot.version == base.version => {
+                        if !section_hint {
+                            continue;
+                        }
+                        (ChangeKind::Retain, "The matched unit's source bytes are unchanged.")
+                    }
                     (false, false) => (
                         ChangeKind::Edit,
                         "The ID is restored from its last clean snapshot.",
@@ -292,6 +299,7 @@ fn update(
         &continuations,
         &changes,
     );
+    target.rebuild_section_paths();
     scan::rebuild_range_index(&mut target);
 
     let procedure = ChangeProcedure {
@@ -344,7 +352,9 @@ fn resolved(
         Resolution::Resolved { kind }
     } else {
         let kind = match kind {
-            ChangeKind::Move | ChangeKind::Edit | ChangeKind::MoveAndEdit => RecoveryKind::Restore,
+            ChangeKind::Retain | ChangeKind::Move | ChangeKind::Edit | ChangeKind::MoveAndEdit => {
+                RecoveryKind::Restore
+            }
             ChangeKind::Split => RecoveryKind::Split,
             ChangeKind::Merge => RecoveryKind::Merge,
             ChangeKind::Delete => RecoveryKind::Delete,

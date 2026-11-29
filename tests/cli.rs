@@ -685,8 +685,11 @@ fn rust_api_and_cli_publish_display_math_and_diagrams_through_repair() {
     assert_eq!(preview.diagnostics[0].kind, DiagnosticKind::Unsupported);
     assert_eq!(preview.diagnostics[0].severity, Severity::Info);
     let kinds: Vec<_> = preview.cards.iter().map(|card| card.kind).collect();
-    use UnitKind::{Figure, Paragraph};
-    assert_eq!(kinds, [Paragraph, Paragraph, Figure, Figure, Paragraph]);
+    use UnitKind::{Figure, Heading, Paragraph};
+    assert_eq!(
+        kinds,
+        [Paragraph, Paragraph, Heading, Figure, Figure, Paragraph]
+    );
     assert_eq!(preview.cards[1].text, "\\[\nx=y\n\\]");
     assert_eq!(
         preview.cards[1].spans[0].range.start,
@@ -701,7 +704,7 @@ fn rust_api_and_cli_publish_display_math_and_diagrams_through_repair() {
     let prior = initialize_tex(scan_tex(&root, "v1")).unwrap();
     let math_id = prior.snapshot.units[1].id.as_ref().unwrap();
     assert_eq!(
-        prior.snapshot.units[2].figure_labels().collect::<Vec<_>>(),
+        prior.snapshot.units[3].figure_labels().collect::<Vec<_>>(),
         ["fig:enclosed"]
     );
     publish_confirmed(&prior, &api_output).unwrap();
@@ -805,4 +808,56 @@ fn cli_updates_all_change_kinds_from_tex() {
             "missing {kind:?} from {changes:?}"
         );
     }
+}
+
+#[test]
+fn cli_outline_prints_the_section_tree_counts_and_optional_unit_ids() {
+    let workspace = Workspace::new();
+    fs::write(
+        workspace.path("main.tex"),
+        "Front text.\n\\section{Main}\nMain text.\n\\subsubsection*{Details}\nDetails text.\n\\appendix\n\\section{Supplement}\nAppendix text.",
+    )
+    .unwrap();
+    assert_success(workspace.run(&["init", "main.tex", "v1", "map.json"]));
+    let outline = assert_success(workspace.run(&["outline", "map.json"]));
+    assert_eq!(
+        String::from_utf8(outline).unwrap(),
+        concat!(
+            "\\section Main [p-000000000002] (3 units)\n",
+            "  \\subsubsection* Details [p-000000000004] (1 unit)\n",
+            "    \\appendix\n",
+            "\\section Supplement [p-000000000006] [appendix] (1 unit)\n"
+        )
+    );
+    let outline = assert_success(workspace.run(&["outline", "map.json", "--units"]));
+    assert_eq!(
+        String::from_utf8(outline).unwrap(),
+        concat!(
+            "p-000000000001\n",
+            "\\section Main [p-000000000002] (3 units)\n",
+            "  p-000000000003\n",
+            "  \\subsubsection* Details [p-000000000004] (1 unit)\n",
+            "    p-000000000005\n",
+            "    \\appendix\n",
+            "\\section Supplement [p-000000000006] [appendix] (1 unit)\n",
+            "  p-000000000007\n"
+        )
+    );
+
+    let preview = assert_success(workspace.run(&["preview", "main.tex", "draft"]));
+    let preview: Value = serde_json::from_slice(&preview).unwrap();
+    assert_eq!(
+        preview["cards"][4]["section_path"],
+        serde_json::json!([
+            {"id": null, "level": "section", "title": "Main"},
+            {"id": null, "level": "subsubsection", "title": "Details"}
+        ])
+    );
+    let start = "Front text.\n\\section{Main}\n".len().to_string();
+    let lookup = assert_success(workspace.run(&["lookup", "map.json", "main.tex", &start, &start]));
+    let lookup: Value = serde_json::from_slice(&lookup).unwrap();
+    assert_eq!(
+        lookup[0]["section_path"],
+        serde_json::json!([{"id": "p-000000000002", "level": "section", "title": "Main"}])
+    );
 }

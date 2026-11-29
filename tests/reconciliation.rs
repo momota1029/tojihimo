@@ -19,6 +19,7 @@ fn empty() -> SourceMap {
             traversal: Vec::new(),
             units: Vec::new(),
             merge_successors: Vec::new(),
+            appendix_markers: Vec::new(),
         },
     }
 }

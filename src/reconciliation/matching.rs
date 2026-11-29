@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use crate::{Candidate, Snapshot, Unit};
+use crate::{Candidate, PermanentId, Snapshot, Unit};
 
 use super::transport;
 
@@ -11,12 +11,14 @@ const CANDIDATE_DISTANCE: i64 = 5_000;
 const MARGIN: i64 = 500;
 const MIN_COVERAGE: i64 = 7_000;
 const FRAGMENT_PENALTY: i64 = 2_500;
+const SECTION_RATIONALE: &str = "Matching section paths broke a near tie.";
 
 pub(super) enum Correspondence {
     OneToOne {
         old: usize,
         new: usize,
         rationale: String,
+        section_hint: bool,
     },
     Split {
         old: usize,
@@ -60,12 +62,24 @@ impl Pair {
         }
     }
 
+    fn clearly_beats(&self, other: &Self) -> bool {
+        other.cost > self.cost + MARGIN && other.whole > self.whole + MARGIN
+    }
+
+    fn nearly_tied(&self, other: &Self) -> bool {
+        (self.cost - other.cost).abs() <= MARGIN && (self.whole - other.whole).abs() <= MARGIN
+    }
+
     fn rationale(&self) -> String {
+        self.rationale_with_flow(self.flow)
+    }
+
+    fn rationale_with_flow(&self, flow: usize) -> String {
         format!(
             "Whole-text distance {}%, transport cost {}%, and {} transported characters.",
             percent(self.whole),
             percent(self.cost),
-            self.flow
+            flow
         )
     }
 
@@ -85,6 +99,7 @@ impl Pair {
 pub(super) struct Text {
     exact: String,
     normalized: Vec<char>,
+    section_path: Option<Vec<PermanentId>>,
 }
 
 impl Text {
@@ -102,7 +117,8 @@ pub(super) fn texts(snapshot: &Snapshot) -> Vec<Text> {
     snapshot
         .units
         .iter()
-        .map(|unit| {
+        .zip(snapshot.section_paths())
+        .map(|(unit, path)| {
             let exact: String = unit
                 .spans
                 .iter()
@@ -117,7 +133,15 @@ pub(super) fn texts(snapshot: &Snapshot) -> Vec<Text> {
                 .join(" ")
                 .chars()
                 .collect();
-            Text { exact, normalized }
+            let section_path = path
+                .into_iter()
+                .map(|index| snapshot.units[index].id.clone())
+                .collect();
+            Text {
+                exact,
+                normalized,
+                section_path,
+            }
         })
         .collect()
 }
@@ -152,9 +176,8 @@ pub(super) fn correspondences(
         }
     }
 
-    transport::solve(&old_mass, &new_mass, &mut pairs, UNMATCHED_COST, |pair| {
-        !blocked[pair.old] && !blocked[old.len() + pair.new]
-    });
+    let eligible = |pair: &Pair| !blocked[pair.old] && !blocked[old.len() + pair.new];
+    transport::solve(&old_mass, &new_mass, &mut pairs, UNMATCHED_COST, eligible);
     for (index, pair) in pairs.iter().enumerate() {
         let after = old.len() + pair.new;
         if base[pair.old].id.is_some()
@@ -164,10 +187,7 @@ pub(super) fn correspondences(
                 .iter()
                 .chain(&adjacent[after])
                 .all(|&other| {
-                    other == index
-                        || (pairs[other].flow == 0
-                            && pairs[other].cost > pair.cost + MARGIN
-                            && pairs[other].whole > pair.whole + MARGIN)
+                    other == index || (pairs[other].flow == 0 && pair.clearly_beats(&pairs[other]))
                 })
         {
             assigned[pair.old] = true;
@@ -176,8 +196,98 @@ pub(super) fn correspondences(
                 old: pair.old,
                 new: pair.new,
                 rationale: pair.rationale(),
+                section_hint: false,
             });
         }
+    }
+
+    let mut anchors = heading_anchors(base, target, &matches);
+    let target_paths = target.section_paths();
+    let before_section_matches = matches.len();
+    loop {
+        let section_paths: Vec<Option<Vec<_>>> = target_paths
+            .iter()
+            .map(|path| path.iter().map(|&heading| anchors[heading]).collect())
+            .collect();
+        let same_section = |pair: &Pair| -> Option<bool> {
+            let old_path = old[pair.old].section_path.as_ref()?;
+            let new_path = section_paths[pair.new].as_ref()?;
+            Some(old_path.iter().eq(new_path.iter().copied()))
+        };
+        let preferred: Vec<_> = pairs
+            .iter()
+            .enumerate()
+            .filter(|&(index, pair)| {
+                let after = old.len() + pair.new;
+                if assigned[pair.old]
+                    || assigned[after]
+                    || base[pair.old].id.is_none()
+                    || !eligible(pair)
+                    || pair.whole > CONFIRM_DISTANCE
+                    || !covered(
+                        old_mass[pair.old].min(new_mass[pair.new]),
+                        old_mass[pair.old].max(new_mass[pair.new]),
+                    )
+                    || old[pair.old]
+                        .section_path
+                        .as_ref()
+                        .is_none_or(Vec::is_empty)
+                    || same_section(pair) != Some(true)
+                {
+                    return false;
+                }
+
+                let mut used_hint = false;
+                let best = adjacent[pair.old]
+                    .iter()
+                    .chain(&adjacent[after])
+                    .all(|&other| {
+                        let alternative = &pairs[other];
+                        if other == index || pair.clearly_beats(alternative) {
+                            return true;
+                        }
+                        // A differing target heading occurrence cannot take the ID
+                        // of a heading already anchored to this path.
+                        let different_path = same_section(alternative) == Some(false)
+                            || (alternative.old == pair.old
+                                && target_paths[alternative.new] != target_paths[pair.new]);
+                        let breaks_tie = pair.nearly_tied(alternative) && different_path;
+                        used_hint |= breaks_tie;
+                        breaks_tie
+                    });
+                best && used_hint
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if preferred.is_empty() {
+            break;
+        }
+        // Each preferred pair wins at both endpoints. Reserve it before
+        // offering newly matched heading IDs as evidence for descendants.
+        for index in preferred {
+            let pair = &pairs[index];
+            let reserved = old_mass[pair.old].min(new_mass[pair.new]);
+            assigned[pair.old] = true;
+            assigned[old.len() + pair.new] = true;
+            if target.units[pair.new].heading.is_some() {
+                anchors[pair.new] = base[pair.old].id.as_ref();
+            }
+            matches.push(Correspondence::OneToOne {
+                old: pair.old,
+                new: pair.new,
+                rationale: format!("{} {SECTION_RATIONALE}", pair.rationale_with_flow(reserved)),
+                section_hint: true,
+            });
+        }
+    }
+    if matches.len() > before_section_matches {
+        // Recompute transport so no split or merge uses the reserved text mass.
+        for pair in &mut pairs {
+            pair.flow = 0;
+        }
+        transport::solve(&old_mass, &new_mass, &mut pairs, UNMATCHED_COST, |pair| {
+            eligible(pair) && !assigned[pair.old] && !assigned[old.len() + pair.new]
+        });
     }
 
     for node in 0..assigned.len() {
@@ -187,6 +297,22 @@ pub(super) fn correspondences(
         }
     }
     matches
+}
+
+fn heading_anchors<'a>(
+    base: &[&'a Unit],
+    target: &Snapshot,
+    matches: &[Correspondence],
+) -> Vec<Option<&'a PermanentId>> {
+    let mut anchors = vec![None; target.units.len()];
+    for matched in matches {
+        if let Correspondence::OneToOne { old, new, .. } = *matched {
+            if target.units[new].heading.is_some() {
+                anchors[new] = base[old].id.as_ref();
+            }
+        }
+    }
+    anchors
 }
 
 fn exact_matches(
@@ -227,6 +353,7 @@ fn exact_matches(
                     new: new_index,
                     rationale: "Exact source text occurs once for this unit kind on each side."
                         .into(),
+                    section_hint: false,
                 });
             }
         }

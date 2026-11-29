@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::{ByteRange, NestedBlock, PermanentId, Snapshot, SourceSpan, UnitKind};
+use crate::{
+    ByteRange, Heading, NestedBlock, PermanentId, SectionPathEntry, Snapshot, SourceSpan, UnitKind,
+};
 
 /// Order in which to report unit spans that overlap a file range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +28,9 @@ pub struct LookupMatch<'a> {
         serialize_with = "crate::nested::block_records::serialize"
     )]
     pub nested_blocks: &'a [NestedBlock],
+    pub section_path: Vec<SectionPathEntry<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<&'a Heading>,
 }
 
 impl Snapshot {
@@ -51,6 +56,7 @@ impl Snapshot {
         }
 
         let mut matches = Vec::new();
+        let section_paths = self.section_paths();
         for (unit_index, unit) in self.units.iter().enumerate() {
             for (unit_span_index, &traversal_index) in unit.spans.iter().enumerate() {
                 let span = self
@@ -66,6 +72,8 @@ impl Snapshot {
                         span,
                         unit_span_index,
                         nested_blocks: &unit.nested_blocks,
+                        section_path: self.describe_section_path(&section_paths[unit_index]),
+                        heading: unit.heading.as_ref(),
                     });
                 }
             }

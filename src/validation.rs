@@ -99,6 +99,7 @@ impl Snapshot {
         }
 
         self.validate_lineage()?;
+        self.validate_sections(&sources)?;
         self.validate_proof_relations()
     }
 
@@ -536,6 +537,11 @@ fn validate_resolved<'a>(
     };
     let valid = match (kind, old.as_slice(), new.as_slice()) {
         (ChangeKind::Move | ChangeKind::Edit | ChangeKind::MoveAndEdit, [old], [new]) => old == new,
+        (ChangeKind::Retain, [old], [new]) => {
+            old == new
+                && before[0].kind == after[0].kind
+                && before[0].content_hash == after[0].content_hash
+        }
         (ChangeKind::Insert, [], [new]) => {
             !base_ids.contains_key(new) && after[0].split_parent.is_none()
         }

@@ -289,6 +289,13 @@ impl Input {
         &self.sources[token.source].original_text[token.start..token.end]
     }
 
+    pub(super) fn at_line_start(&self, token: Token) -> bool {
+        self.sources[token.source].original_text[..token.start]
+            .rsplit(['\r', '\n'])
+            .next()
+            .is_some_and(|line| line.trim().is_empty())
+    }
+
     pub(super) fn can_close_groups(&self, mut depth: usize) -> bool {
         let mut budget = 4096;
         for active in self.frames.iter().rev() {

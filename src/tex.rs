@@ -4,7 +4,7 @@ mod input;
 mod parser;
 mod preview;
 
-pub use preview::{preview_tex, CardPreview, PreviewCard};
+pub use preview::{preview_tex, CardPreview, PreviewCard, PreviewSection};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::reconciliation::ScannedProofRelation;
 use crate::{
-    ByteRange, ContentHash, NestedBlock, NestedBlockKind, NestedFragment, RangeIndexEntry,
+    ByteRange, ContentHash, Heading, NestedBlock, NestedBlockKind, NestedFragment, RangeIndexEntry,
     Snapshot, SourceSpan, Unit, UnitKind,
 };
 use serde::{Deserialize, Serialize};
@@ -299,8 +299,8 @@ pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResul
     }
     match Input::open(root) {
         Ok(input) => {
-            let (input, units, issues) = parser::parse(input);
-            assemble(input, version, units, issues, initial)
+            let (input, units, markers, issues) = parser::parse(input);
+            assemble(input, version, units, markers, issues, initial)
         }
         Err(diagnostic) => {
             initial.push(diagnostic);
@@ -311,6 +311,7 @@ pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResul
                     traversal: Vec::new(),
                     units: Vec::new(),
                     merge_successors: Vec::new(),
+                    appendix_markers: Vec::new(),
                 },
                 diagnostics: initial,
                 damaged_regions: Vec::new(),
@@ -330,6 +331,7 @@ struct ScannedUnit {
     tokens: Range<usize>,
     annotations: BTreeMap<String, serde_json::Value>,
     nested_blocks: Vec<ScannedNestedBlock>,
+    heading: Option<Heading>,
 }
 
 struct ScannedNestedBlock {
@@ -346,11 +348,26 @@ fn assemble(
     input: Input,
     version: String,
     units: Vec<ScannedUnit>,
+    markers: Vec<usize>,
     issues: Vec<Issue>,
     mut diagnostics: Vec<TexDiagnostic>,
 ) -> ScanResult {
     let mut sources = input.sources;
     let mut traversal = Vec::new();
+    let mut markers = markers.into_iter().peekable();
+    let mut appendix_markers = Vec::new();
+    let mut append_untracked = |mut range: Range<usize>, traversal: &mut Vec<SourceSpan>| {
+        let extend = |range, traversal: &mut Vec<SourceSpan>| {
+            traversal.extend(fragments(&input.tokens[range], &sources).map(|(_, span, _)| span));
+        };
+        while let Some(marker) = markers.next_if(|&marker| marker < range.end) {
+            extend(range.start..marker, traversal);
+            appendix_markers.push(traversal.len());
+            extend(marker..marker + 1, traversal);
+            range.start = marker + 1;
+        }
+        extend(range, traversal);
+    };
     let mut damaged_regions = Vec::new();
     let mut pending = Vec::new();
     for Issue { diagnostic, tokens } in issues {
@@ -390,10 +407,7 @@ fn assemble(
                     }),
                 );
             }
-            traversal.extend(
-                fragments(&input.tokens[previous_end..unit.tokens.start], &sources)
-                    .map(|(_, span, _)| span),
-            );
+            append_untracked(previous_end..unit.tokens.start, &mut traversal);
             previous_end = unit.tokens.end;
             let start = traversal.len();
             let mut fragment_text = Vec::new();
@@ -425,10 +439,12 @@ fn assemble(
                 proof_of: None,
                 annotations: unit.annotations,
                 nested_blocks,
+                heading: unit.heading,
+                section_path: Vec::new(),
             }
         })
         .collect();
-    traversal.extend(fragments(&input.tokens[previous_end..], &sources).map(|(_, span, _)| span));
+    append_untracked(previous_end..input.tokens.len(), &mut traversal);
     for (source, ranges) in sources.iter_mut().zip(tracked_ranges) {
         source.range_index = ranges
             .into_iter()
@@ -445,6 +461,7 @@ fn assemble(
             traversal,
             units,
             merge_successors: Vec::new(),
+            appendix_markers,
         },
         clean: diagnostics_are_clean(&diagnostics),
         diagnostics,

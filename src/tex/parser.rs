@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use crate::nested::MAX_ENVIRONMENTS;
-use crate::UnitKind;
+use crate::{Heading, HeadingLevel, UnitKind};
 
 use self::blocks::Block;
 use self::diagrams::{is_tikz, StandaloneDiagram};
@@ -46,6 +46,8 @@ struct Math {
 struct Parser {
     input: Input,
     units: Vec<ScannedUnit>,
+    appendix_markers: Vec<usize>,
+    heading_accepts_label: bool,
     paragraph: Option<Range<usize>>,
     adjacent_theorem: Option<usize>,
     blocks: Vec<Block>,
@@ -62,10 +64,12 @@ struct Parser {
     document_ended: bool,
 }
 
-pub(super) fn parse(input: Input) -> (Input, Vec<ScannedUnit>, Vec<Issue>) {
+pub(super) fn parse(input: Input) -> (Input, Vec<ScannedUnit>, Vec<usize>, Vec<Issue>) {
     let mut parser = Parser {
         input,
         units: Vec::new(),
+        appendix_markers: Vec::new(),
+        heading_accepts_label: false,
         paragraph: None,
         adjacent_theorem: None,
         blocks: Vec::new(),
@@ -82,7 +86,12 @@ pub(super) fn parse(input: Input) -> (Input, Vec<ScannedUnit>, Vec<Issue>) {
         document_ended: false,
     };
     parser.run();
-    (parser.input, parser.units, parser.issues)
+    (
+        parser.input,
+        parser.units,
+        parser.appendix_markers,
+        parser.issues,
+    )
 }
 
 impl Parser {
@@ -98,7 +107,15 @@ impl Parser {
                     break;
                 }
             };
+            if !token.kind.is_trivia()
+                && token.kind != Kind::IncludeEnd
+                && !(token.kind == Kind::Command
+                    && matches!(self.input.text(token), "\\label" | "\\input" | "\\include"))
+            {
+                self.heading_accepts_label = false;
+            }
             if let Err(error) = self.step(token, start) {
+                self.heading_accepts_label = false;
                 if self.paragraph.is_some() || matches!(token.kind, Kind::CloseBrace | Kind::Dollar)
                 {
                     self.body(start);
@@ -194,6 +211,9 @@ impl Parser {
                 )
             });
         }
+        if let Some(level) = HeadingLevel::from_command(name) {
+            return self.heading(token, start, level);
+        }
         match name {
             "\\input" => self.input_command(token, start, false),
             "\\include" => self.input_command(token, start, true),
@@ -216,24 +236,9 @@ impl Parser {
                 self.body(start);
                 Ok(())
             }
-            name if is_heading(name) => {
-                if self.separated {
-                    self.recover_structure(start, self.document_depth());
-                }
-                if !self.is_outer() {
-                    self.body(start);
-                    return Err(
-                        self.unsupported(token, "section heading inside a group or environment")
-                    );
-                }
-                self.boundary();
-                self.take_star()?;
-                self.optional_argument()?;
-                self.required_argument(token)?;
-                Ok(())
-            }
             name if is_boundary(name) => {
                 let paragraph_break = name == "\\par";
+                let appendix = name == "\\appendix";
                 if self.separated
                     && matches!(
                         name,
@@ -247,6 +252,9 @@ impl Parser {
                 }
                 if self.is_outer() {
                     self.boundary();
+                    if appendix {
+                        self.appendix_markers.push(start);
+                    }
                 } else {
                     self.body(start);
                 }
@@ -260,9 +268,85 @@ impl Parser {
         }
     }
 
+    fn heading(
+        &mut self,
+        token: Token,
+        start: usize,
+        level: HeadingLevel,
+    ) -> Result<(), TexDiagnostic> {
+        if self.separated {
+            self.recover_structure(start, self.document_depth());
+        }
+        if !self.is_outer() {
+            self.body(start);
+            return Err(self.unsupported(token, "section heading inside a group or environment"));
+        }
+        self.boundary();
+        let mut heading = Heading {
+            level,
+            starred: false,
+            short_title: None,
+            title: None,
+            labels: Vec::new(),
+        };
+        let result = self.heading_arguments(token, &mut heading);
+        self.units.push(ScannedUnit {
+            kind: UnitKind::Heading,
+            tokens: start..self.input.tokens.len(),
+            annotations: BTreeMap::new(),
+            nested_blocks: Vec::new(),
+            heading: Some(heading),
+        });
+        self.heading_accepts_label = result.is_ok();
+        result
+    }
+
+    fn heading_arguments(
+        &mut self,
+        site: Token,
+        heading: &mut Heading,
+    ) -> Result<(), TexDiagnostic> {
+        heading.starred = self.take_star()?;
+        self.skip_trivia()?;
+        if let Some(open) = self
+            .input
+            .peek()
+            .filter(|token| token.kind == Kind::OpenBracket)
+        {
+            let range = self.delimited_argument(open, Kind::CloseBracket, true, true)?;
+            heading.short_title = Some(self.argument_text(range));
+        }
+        self.skip_trivia()?;
+        let Some(open) = self
+            .input
+            .peek()
+            .filter(|token| token.kind == Kind::OpenBrace)
+        else {
+            return Err(self.incomplete(site, "expected a braced argument"));
+        };
+        let range = self.delimited_argument(open, Kind::CloseBrace, true, true)?;
+        heading.title = Some(self.argument_text(range));
+        Ok(())
+    }
+
+    fn argument_text(&self, range: Range<usize>) -> String {
+        self.input.tokens[range]
+            .iter()
+            .map(|&token| self.input.text(token))
+            .collect()
+    }
+
     fn label(&mut self, token: Token, start: usize) -> Result<(), TexDiagnostic> {
-        let argument = self.required_argument(token)?;
-        let mut keys = self.keys(token, argument, false)?;
+        let keys = self
+            .required_argument(token)
+            .and_then(|argument| self.keys(token, argument, false));
+        if self.heading_accepts_label {
+            let unit = self.units.last_mut().expect("heading to attach label to");
+            unit.tokens.end = self.input.tokens.len();
+            unit.heading.as_mut().unwrap().labels.extend(keys?);
+            return Ok(());
+        }
+        let mut keys = keys?;
         if let Some(block) = self.blocks.last_mut() {
             block.labels.append(&mut keys);
         } else if self.paragraph.is_some() {
@@ -425,6 +509,7 @@ impl Parser {
             self.paragraph = None;
             self.diagram = None;
             self.units.clear();
+            self.appendix_markers.clear();
             self.adjacent_theorem = None;
         } else if let Some(kind) = kind.filter(|&kind| self.tracks_environment(kind, opaque)) {
             self.begin_block(kind, start);
@@ -584,16 +669,16 @@ impl Parser {
         Ok(())
     }
 
-    fn take_star(&mut self) -> Result<(), TexDiagnostic> {
+    fn take_star(&mut self) -> Result<bool, TexDiagnostic> {
         self.skip_trivia()?;
-        if self
+        let starred = self
             .input
             .peek()
-            .is_some_and(|token| self.input.text(token) == "*")
-        {
+            .is_some_and(|token| self.input.text(token) == "*");
+        if starred {
             self.input.bump()?;
         }
-        Ok(())
+        Ok(starred)
     }
 
     fn optional_argument(&mut self) -> Result<Option<Range<usize>>, TexDiagnostic> {
@@ -615,7 +700,7 @@ impl Parser {
     }
 
     fn argument(&mut self, open: Token, close: Kind) -> Result<Range<usize>, TexDiagnostic> {
-        self.delimited_argument(open, close, true)
+        self.delimited_argument(open, close, true, false)
     }
 
     fn delimited_argument(
@@ -623,12 +708,18 @@ impl Parser {
         open: Token,
         close: Kind,
         stop_at_blank_line: bool,
+        heading: bool,
     ) -> Result<Range<usize>, TexDiagnostic> {
         self.input.bump()?;
         let start = self.input.tokens.len();
         let mut nested = 0usize;
         while let Some(token) = self.input.peek() {
             if token.kind == Kind::IncludeEnd
+                || (heading
+                    && token.kind == Kind::Command
+                    && (HeadingLevel::from_command(self.input.text(token)).is_some()
+                        || matches!(self.input.text(token), "\\appendix" | "\\end" | "\\par"))
+                    && self.input.at_line_start(token))
                 || (stop_at_blank_line && token.kind == (Kind::LineEnd { blank: true }))
                 || (close == Kind::CloseBracket
                     && nested == 0
@@ -772,6 +863,7 @@ impl Parser {
                 tokens,
                 annotations: BTreeMap::new(),
                 nested_blocks: Vec::new(),
+                heading: None,
             });
         }
     }
@@ -825,19 +917,6 @@ impl Parser {
 
 fn is_argument_trivia(kind: Kind) -> bool {
     kind.is_trivia() && !matches!(kind, Kind::LineEnd { blank: true })
-}
-
-fn is_heading(name: &str) -> bool {
-    matches!(
-        name,
-        "\\part"
-            | "\\chapter"
-            | "\\section"
-            | "\\subsection"
-            | "\\subsubsection"
-            | "\\paragraph"
-            | "\\subparagraph"
-    )
 }
 
 fn is_boundary(name: &str) -> bool {

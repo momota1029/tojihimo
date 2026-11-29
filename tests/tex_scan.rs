@@ -227,12 +227,12 @@ fn distant_proof_keeps_ordered_title_references_only() {
     let result = Manuscript::new(&[("main.tex", root)]).result();
     assert!(result.clean, "{:?}", result.diagnostics);
     let snapshot = &result.snapshot;
-    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(snapshot.units.len(), 3);
     assert_eq!(
         snapshot.units[0].theorem_labels().collect::<Vec<_>>(),
         ["thm:x", "thm:alias"]
     );
-    let proof = &snapshot.units[1];
+    let proof = &snapshot.units[2];
     assert_eq!(proof.kind, UnitKind::Proof);
     assert_eq!(
         proof.proof_hints(),
@@ -244,7 +244,7 @@ fn distant_proof_keeps_ordered_title_references_only() {
         })
     );
     assert_eq!(
-        result.proof_relations()[1],
+        result.proof_relations()[2],
         Some(ScannedProofRelation::Reference {
             label: "thm:x".into(),
             theorem: 0,
@@ -261,7 +261,7 @@ fn distant_proof_keeps_ordered_title_references_only() {
 
     let map = initialize_tex(result).unwrap();
     assert_eq!(
-        map.snapshot.units[1].proof_of,
+        map.snapshot.units[2].proof_of,
         Some(ProofRelation::Reference {
             label: "thm:x".into(),
             theorem_id: map.snapshot.units[0].id.clone().unwrap(),
@@ -287,7 +287,7 @@ fn proof_in_another_input_file_and_theorem_spanning_files() {
     assert!(result.clean, "{:?}", result.diagnostics);
     let snapshot = &result.snapshot;
 
-    assert_eq!(snapshot.units.len(), 2);
+    assert_eq!(snapshot.units.len(), 3);
     assert_eq!(
         fragments(snapshot, 0),
         [
@@ -296,7 +296,7 @@ fn proof_in_another_input_file_and_theorem_spanning_files() {
         ]
     );
     assert_eq!(
-        fragments(snapshot, 1),
+        fragments(snapshot, 2),
         [
             ("proofs.tex", r"\begin{proof}[For \ref{thm:cross}]証明。"),
             ("proof-end.tex", r"Done.\end{proof}"),
@@ -307,7 +307,7 @@ fn proof_in_another_input_file_and_theorem_spanning_files() {
         ["thm:cross"]
     );
     assert_eq!(
-        snapshot.units[1].proof_hints(),
+        snapshot.units[2].proof_hints(),
         Some(ProofHints {
             ref_keys: vec!["thm:cross".into()],
             adjacent_theorem: None
@@ -315,7 +315,7 @@ fn proof_in_another_input_file_and_theorem_spanning_files() {
     );
     let map = initialize_tex(result).unwrap();
     assert_eq!(
-        map.snapshot.units[1].proof_of,
+        map.snapshot.units[2].proof_of,
         Some(ProofRelation::Reference {
             label: "thm:cross".into(),
             theorem_id: map.snapshot.units[0].id.clone().unwrap(),
@@ -329,10 +329,10 @@ fn proof_without_a_hint_stays_unlinked() {
 \section{Another section}
 \begin{proof}There is no title.\end{proof}";
     let snapshot = Manuscript::new(&[("main.tex", root)]).scan();
-    assert_eq!(snapshot.units.len(), 2);
-    assert_eq!(snapshot.units[1].kind, UnitKind::Proof);
+    assert_eq!(snapshot.units.len(), 3);
+    assert_eq!(snapshot.units[2].kind, UnitKind::Proof);
     assert_eq!(
-        snapshot.units[1].proof_hints(),
+        snapshot.units[2].proof_hints(),
         Some(ProofHints {
             ref_keys: vec![],
             adjacent_theorem: None
@@ -425,7 +425,7 @@ fn repeated_input_cannot_resolve_a_reference_to_a_duplicated_label() {
         assert_eq!(theorem.theorem_labels().collect::<Vec<_>>(), ["thm:repeat"]);
     }
     assert_eq!(
-        map.snapshot.units[2].proof_of,
+        map.snapshot.units[3].proof_of,
         Some(ProofRelation::Unresolved {
             ref_keys: vec!["thm:repeat".into()],
             candidate_theorems: vec![0, 1],
@@ -622,7 +622,7 @@ fn recovers_an_unclosed_theorem_at_the_next_section() {
 
     assert!(!result.clean);
     assert_eq!(result.diagnostics.len(), 1);
-    assert_eq!(snapshot.units.len(), 3);
+    assert_eq!(snapshot.units.len(), 4);
     assert_eq!(fragments(snapshot, 0), [("main.tex", "Before.")]);
     assert_eq!(snapshot.units[1].kind, UnitKind::Theorem);
     assert_eq!(
@@ -630,9 +630,11 @@ fn recovers_an_unclosed_theorem_at_the_next_section() {
         ["thm:broken"]
     );
     assert_eq!(damage_text(&result, 1), [format!("{opening}\n\n")]);
-    assert_eq!(fragments(snapshot, 2), [("main.tex", "After.")]);
+    assert_eq!(fragments(snapshot, 2), [("main.tex", r"\section{Next}")]);
+    assert_eq!(fragments(snapshot, 3), [("main.tex", "After.")]);
     assert!(!snapshot.units[0].is_damaged());
     assert!(!snapshot.units[2].is_damaged());
+    assert!(!snapshot.units[3].is_damaged());
 }
 
 #[test]
@@ -793,15 +795,16 @@ fn damage_is_attached_to_the_affected_input_occurrence() {
     );
     let result = Manuscript::new(&[("main.tex", root), ("piece.tex", "Same.")]).result();
     let units = &result.snapshot.units;
-    assert_eq!(units.len(), 2);
+    assert_eq!(units.len(), 3);
     assert_eq!(units[0].kind, UnitKind::Theorem);
     assert!(units[0].is_damaged());
     assert_eq!(
         damage_text(&result, 0),
         [r"\begin{theorem}", "Same.", "\n\n"]
     );
-    assert_eq!(fragments(&result.snapshot, 1), [("piece.tex", "Same.")]);
+    assert_eq!(fragments(&result.snapshot, 2), [("piece.tex", "Same.")]);
     assert!(!units[1].is_damaged());
+    assert!(!units[2].is_damaged());
 }
 
 #[test]
@@ -834,8 +837,8 @@ fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
     let initial = initialize_tex(scan).unwrap();
     let original = &initial.snapshot.units;
     let theorem = original[0].id.clone().unwrap();
-    let paragraph = original[1].id.clone().unwrap();
-    let proof = original[2].id.clone().unwrap();
+    let paragraph = original[2].id.clone().unwrap();
+    let proof = original[3].id.clone().unwrap();
     assert_eq!(initial.format_version, FORMAT_VERSION);
     assert_eq!(initial.snapshot.traversal, traversal);
     assert_eq!(
@@ -846,10 +849,10 @@ fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
             ("main.tex", r"\end{theorem}"),
         ]
     );
-    assert_ne!(original[0].spans[1], original[1].spans[0]);
+    assert_ne!(original[0].spans[1], original[2].spans[0]);
     assert_eq!(
         traversal[original[0].spans[1]],
-        traversal[original[1].spans[0]]
+        traversal[original[2].spans[0]]
     );
     assert_eq!(
         initial.snapshot.sources[1].ids_at(&traversal[original[0].spans[1]].range),
@@ -860,7 +863,7 @@ fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
     let scan = scan_tex(manuscript.root(), "broken");
     assert!(!scan.clean);
     assert!(scan.snapshot.units[0].is_damaged());
-    assert!(!scan.snapshot.units[1].is_damaged());
+    assert!(!scan.snapshot.units[2].is_damaged());
     let damaged = reconcile_tex(&initial, scan.clone()).unwrap();
     let procedure = &damaged.history.last().unwrap().procedure;
     let metadata = procedure.tex_scan.as_ref().unwrap();
@@ -870,8 +873,8 @@ fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
         damaged.snapshot.units[0].damage(),
         scan.snapshot.units[0].damage()
     );
-    assert_eq!(damaged.snapshot.units[1].id.as_ref(), Some(&paragraph));
-    assert_eq!(damaged.snapshot.units[2].id.as_ref(), Some(&proof));
+    assert_eq!(damaged.snapshot.units[2].id.as_ref(), Some(&paragraph));
+    assert_eq!(damaged.snapshot.units[3].id.as_ref(), Some(&proof));
     assert!(damaged.snapshot.units[0].id.is_none());
     assert!(damaged.snapshot.unit_by_id(&theorem).is_none());
     assert!(procedure.changes.iter().any(|change| matches!(
@@ -880,7 +883,7 @@ fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
             if stale.len() == 1 && stale[0].id == theorem && stale[0].version == "before"
     )));
     assert_eq!(
-        damaged.snapshot.units[2].proof_of,
+        damaged.snapshot.units[3].proof_of,
         Some(ProofRelation::Unresolved {
             ref_keys: vec!["thm:result".into()],
             candidate_theorems: vec![0],
@@ -899,15 +902,15 @@ fn pending_tex_damage_distinguishes_repeated_input_and_restores_the_theorem() {
         .iter()
         .all(|unit| !unit.is_damaged()));
     assert_eq!(repaired.snapshot.units[0].id.as_ref(), Some(&theorem));
-    assert_eq!(repaired.snapshot.units[1].id.as_ref(), Some(&paragraph));
-    assert_eq!(repaired.snapshot.units[2].id.as_ref(), Some(&proof));
+    assert_eq!(repaired.snapshot.units[2].id.as_ref(), Some(&paragraph));
+    assert_eq!(repaired.snapshot.units[3].id.as_ref(), Some(&proof));
     assert!(procedure.changes.iter().any(|change| matches!(
         &change.resolution,
         Resolution::Recovered { kind: RecoveryKind::Restore, stale }
             if stale.len() == 1 && stale[0].id == theorem && change.after == [0]
     )));
     assert_eq!(
-        repaired.snapshot.units[2].proof_of,
+        repaired.snapshot.units[3].proof_of,
         Some(ProofRelation::Reference {
             label: "thm:result".into(),
             theorem_id: theorem,
@@ -1442,14 +1445,14 @@ fn malformed_display_math_recovers_at_the_next_heading() {
                 end: start + command.len()
             }
         );
-        assert_eq!(snapshot.units.len(), 4);
+        assert_eq!(snapshot.units.len(), 5);
         assert_eq!(fragments(snapshot, 0), [("main.tex", "前。")]);
         assert_eq!(fragments(snapshot, 1), [("main.tex", broken.as_str())]);
         assert_eq!(damage_text(&result, 1), [format!("{broken}\n\n")]);
-        assert_eq!(snapshot.units[2].kind, UnitKind::Figure);
-        assert_eq!(fragments(snapshot, 2), [("main.tex", diagram)]);
-        assert_eq!(fragments(snapshot, 3), [("main.tex", "後。")]);
-        for index in [0, 2, 3] {
+        assert_eq!(snapshot.units[3].kind, UnitKind::Figure);
+        assert_eq!(fragments(snapshot, 3), [("main.tex", diagram)]);
+        assert_eq!(fragments(snapshot, 4), [("main.tex", "後。")]);
+        for index in [0, 2, 3, 4] {
             assert!(!snapshot.units[index].is_damaged());
         }
     }
@@ -1510,10 +1513,17 @@ fn ams_paper_fixture_preserves_unit_kinds_and_exact_physical_bytes() {
         assert_eq!(source.path, path);
         assert_eq!(source.original_text, text);
     }
-    use UnitKind::{Figure, Paragraph, Proof, Theorem};
+    use UnitKind::{Figure, Heading, Paragraph, Proof, Theorem};
     let expected = [
         (0, Paragraph, r"\begin{abstract}", r"\end{abstract}"),
+        (0, Heading, r"\section*{Introduction}", r"\label{sec:intro}"),
         (0, Paragraph, "Write ", "This tail is still prose."),
+        (
+            1,
+            Heading,
+            r"\subsection{Identities}",
+            r"\label{sec:identities}",
+        ),
         (1, Paragraph, "\\[\n  f(x)=x", "g(y)=y\n$$"),
         (1, Paragraph, "\\[\n  (g", "\\]"),
         (
@@ -1527,6 +1537,12 @@ fn ams_paper_fixture_preserves_unit_kinds_and_exact_physical_bytes() {
             Paragraph,
             "The construction",
             "This sentence stays with the list.",
+        ),
+        (
+            2,
+            Heading,
+            r"\subsection{Composition}",
+            r"\label{sec:composition}",
         ),
         (2, Theorem, r"\begin{claim}", r"\end{claim}"),
         (2, Proof, r"\begin{proof}", r"\end{proof}"),
@@ -1561,19 +1577,19 @@ fn ams_paper_fixture_preserves_unit_kinds_and_exact_physical_bytes() {
         assert_eq!(fragments(snapshot, index), [(path, &text[start..end])]);
     }
     assert_eq!(
-        snapshot.units[6].theorem_labels().collect::<Vec<_>>(),
+        snapshot.units[9].theorem_labels().collect::<Vec<_>>(),
         ["cl:composition"]
     );
     assert_eq!(
-        snapshot.units[7].proof_hints().unwrap().adjacent_theorem,
-        Some(6)
+        snapshot.units[10].proof_hints().unwrap().adjacent_theorem,
+        Some(9)
     );
     assert_eq!(
-        snapshot.units[9].figure_labels().collect::<Vec<_>>(),
+        snapshot.units[12].figure_labels().collect::<Vec<_>>(),
         ["tab:objects"]
     );
     assert_eq!(
-        snapshot.units[10].figure_labels().collect::<Vec<_>>(),
+        snapshot.units[13].figure_labels().collect::<Vec<_>>(),
         ["fig:square"]
     );
 }
@@ -1941,4 +1957,363 @@ fn deep_nested_blocks_round_trip_through_v2_json() {
         .unwrap_err()
         .to_string()
         .contains("invalid nested block depth"));
+}
+
+#[test]
+fn section_tree_tracks_heading_arguments_labels_expansion_and_appendix() {
+    use tojihimo::{HeadingLevel, LookupOrder, SectionEntry};
+
+    let manuscript = Manuscript::new(&[
+        (
+            "main.tex",
+            concat!(
+                "Opening.\n\n",
+                "\\part{Work}\n",
+                "\\input{section}\n",
+                "\\label{duplicate}\\label{second}\n",
+                "Body.\n\n",
+                "\\include{supplement}\n",
+                "After the include."
+            ),
+        ),
+        (
+            "section.tex",
+            "\\subsection*[短 {題}]{Long {\\emph{title}}}% exact comment\n\\label{duplicate}",
+        ),
+        (
+            "supplement.tex",
+            concat!(
+                "\\appendix\n\\chapter{Data}\n",
+                "\\subsubsection{Detail}\n",
+                "\\paragraph{Run in}\\subparagraph{More}\n",
+                "\\begin{theorem}Claim.\\end{theorem}\n",
+                "\\begin{proof}Proof.\\end{proof}\n",
+                "\\begin{figure}Figure.\\end{figure}"
+            ),
+        ),
+    ]);
+    let map = initialize_tex(scan_tex(manuscript.root(), "v1")).unwrap();
+    let snapshot = &map.snapshot;
+    assert_eq!(snapshot.units.len(), 12);
+    assert!(snapshot.units[0].section_path.is_empty());
+
+    let heading = snapshot.units[2].heading.as_ref().unwrap();
+    assert_eq!(heading.level, HeadingLevel::Subsection);
+    assert!(heading.starred);
+    assert_eq!(heading.short_title.as_deref(), Some("短 {題}"));
+    assert_eq!(heading.title.as_deref(), Some("Long {\\emph{title}}"));
+    assert_eq!(heading.labels, ["duplicate", "duplicate", "second"]);
+    assert_eq!(
+        fragments(snapshot, 2),
+        [
+            (
+                "section.tex",
+                "\\subsection*[短 {題}]{Long {\\emph{title}}}% exact comment\n\\label{duplicate}"
+            ),
+            ("main.tex", "\n\\label{duplicate}\\label{second}")
+        ]
+    );
+    assert_eq!(snapshot.label_targets("duplicate").len(), 2);
+    assert_eq!(snapshot.resolve_label("second").unwrap().unit_index, 2);
+    let id = |index: usize| snapshot.units[index].id.clone().unwrap();
+    assert_eq!(snapshot.units[2].section_path, [id(1)]);
+    assert_eq!(snapshot.units[3].section_path, [id(1), id(2)]);
+    assert_eq!(snapshot.units[4].section_path, [id(1)]);
+    for index in 8..12 {
+        assert_eq!(
+            snapshot.units[index].section_path,
+            [id(1), id(4), id(5), id(6), id(7)]
+        );
+    }
+
+    let tree = snapshot.section_tree();
+    assert_eq!(tree[0], SectionEntry::Unit { unit_index: 0 });
+    let SectionEntry::Heading {
+        children,
+        in_appendix: false,
+        ..
+    } = &tree[1]
+    else {
+        panic!("expected the part");
+    };
+    let SectionEntry::Heading {
+        children: contents,
+        in_appendix: false,
+        ..
+    } = &children[0]
+    else {
+        panic!("expected the subsection");
+    };
+    assert_eq!(contents[0], SectionEntry::Unit { unit_index: 3 });
+    assert_eq!(
+        contents[1],
+        SectionEntry::Appendix {
+            traversal_index: snapshot.appendix_markers[0]
+        }
+    );
+    assert!(matches!(
+        children[1],
+        SectionEntry::Heading {
+            unit_index: 4,
+            in_appendix: true,
+            ..
+        }
+    ));
+
+    let point = snapshot.traversal[snapshot.units[3].spans[0]].range.start;
+    let path = snapshot.section_path(3).unwrap();
+    let hits = snapshot
+        .lookup(
+            "main.tex",
+            &ByteRange {
+                start: point,
+                end: point,
+            },
+            LookupOrder::ExpandedDocument,
+        )
+        .unwrap();
+    assert_eq!(hits[0].section_path, path);
+    assert_eq!(path[1].title, Some("Long {\\emph{title}}"));
+    assert_eq!(path[1].id, Some(&id(2)));
+
+    let preview = tojihimo::tex::preview_tex(manuscript.root(), "preview");
+    assert_eq!(preview.cards[3].section_path.len(), 2);
+    let path = &preview.cards[3].section_path[1];
+    assert_eq!(path.id, None);
+    assert_eq!(path.level, HeadingLevel::Subsection);
+    assert_eq!(path.title.as_deref(), heading.title.as_deref());
+
+    let json = serde_json::to_value(&map).unwrap();
+    assert_eq!(json["format_version"], 2);
+    assert_eq!(json["snapshot"]["units"][2]["kind"], "heading");
+    let restored: SourceMap = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(map, restored);
+    restored.validate().unwrap();
+    for (index, bad_path) in [
+        (3, vec![id(2), id(1)]),
+        (3, vec![id(1), id(3)]),
+        (3, vec![id(1)]),
+        (2, vec![id(1), id(2)]),
+    ] {
+        let mut bad = json.clone();
+        bad["snapshot"]["units"][index]["section_path"] = serde_json::to_value(bad_path).unwrap();
+        let bad: SourceMap = serde_json::from_value(bad).unwrap();
+        assert!(bad.validate().unwrap_err().contains("section_path"));
+    }
+    let mut bad = map.clone();
+    bad.snapshot.units[2].heading.as_mut().unwrap().level = HeadingLevel::Chapter;
+    assert!(bad.validate().unwrap_err().contains("heading metadata"));
+    let mut bad = map;
+    bad.snapshot.appendix_markers[0] = bad.snapshot.units[3].spans[0];
+    assert!(bad.validate().unwrap_err().contains("appendix_markers"));
+}
+
+#[test]
+fn heading_rename_and_move_retain_its_id_and_update_enclosure() {
+    let source = Manuscript::new(&[(
+        "main.tex",
+        "\\chapter{First book}\n\\section{Extensive proof details}\\label{sec:details}\nA proof detail.\n\\chapter{Second book}\nOther information.",
+    )]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    let heading = v1.snapshot.units[1].id.as_ref().unwrap();
+    let body = v1.snapshot.units[2].id.as_ref().unwrap();
+
+    fs::write(source.root(), "\\chapter{First book}\n\\section{Extensive proof detail}\\label{sec:details}\nA proof detail.\n\\chapter{Second book}\nOther information.").unwrap();
+    let v2 = reconcile_tex(&v1, scan_tex(source.root(), "v2")).unwrap();
+    assert_eq!(v2.snapshot.units[1].id.as_ref(), Some(heading));
+    assert_eq!(
+        v2.snapshot.unit_by_id(body).unwrap().section_path[1],
+        *heading
+    );
+
+    fs::write(
+        source.root(),
+        "\\chapter{First book}\n\\chapter{Second book}\nOther information.\n\\input{details}",
+    )
+    .unwrap();
+    fs::write(
+        source.0.join("details.tex"),
+        "\\section{Extensive proof detail}\\label{sec:details}\nA proof detail.",
+    )
+    .unwrap();
+    let v3 = reconcile_tex(&v2, scan_tex(source.root(), "v3")).unwrap();
+    assert_eq!(v3.snapshot.units[3].id.as_ref(), Some(heading));
+    let second_chapter = v3.snapshot.units[1].id.clone().unwrap();
+    assert_eq!(
+        v3.snapshot.units[3].section_path,
+        std::slice::from_ref(&second_chapter)
+    );
+    assert_eq!(
+        v3.snapshot.unit_by_id(body).unwrap().section_path,
+        [second_chapter, heading.clone()]
+    );
+    assert!(v3.latest_procedure().unwrap().changes.iter().any(|change| {
+        change.after == [3]
+            && change.resolution
+                == (Resolution::Resolved {
+                    kind: tojihimo::ChangeKind::Move,
+                })
+    }));
+}
+
+#[test]
+fn section_path_breaks_duplicate_paragraph_ties_and_records_unchanged_matches() {
+    let source = Manuscript::new(&[(
+        "main.tex",
+        "\\section{North}\nIdentical paragraph.\n\\section{South}\nIdentical paragraph.",
+    )]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    let v2 = reconcile_tex(&v1, scan_tex(source.root(), "v2")).unwrap();
+    for index in [1, 3] {
+        assert_eq!(v2.snapshot.units[index].id, v1.snapshot.units[index].id);
+        assert!(v2.latest_procedure().unwrap().changes.iter().any(|change| {
+            change.after == [index]
+                && change.resolution
+                    == (Resolution::Resolved {
+                        kind: tojihimo::ChangeKind::Retain,
+                    })
+                && change.rationale.contains("section paths broke a near tie")
+        }));
+    }
+
+    fs::write(
+        source.root(),
+        "\\section{South}\nIdentical paragraph.\n\\section{North}\nIdentical paragraph.",
+    )
+    .unwrap();
+    let v3 = reconcile_tex(&v2, scan_tex(source.root(), "v3")).unwrap();
+    assert_eq!(v3.snapshot.units[1].id, v1.snapshot.units[3].id);
+    assert_eq!(v3.snapshot.units[3].id, v1.snapshot.units[1].id);
+}
+
+#[test]
+fn section_hint_can_use_a_nested_heading_matched_by_the_same_hint() {
+    let source = Manuscript::new(&[(
+        "main.tex",
+        "\\section{North}\n\\subsection{Details}\nIdentical paragraph.\n\\section{South}\n\\subsection{Details}\nIdentical paragraph.",
+    )]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    let v2 = reconcile_tex(&v1, scan_tex(source.root(), "v2")).unwrap();
+    for index in [1, 2, 4, 5] {
+        assert_eq!(v2.snapshot.units[index].id, v1.snapshot.units[index].id);
+        assert!(v2.latest_procedure().unwrap().changes.iter().any(|change| {
+            change.after == [index] && change.rationale.contains("section paths broke a near tie")
+        }));
+    }
+}
+
+#[test]
+fn section_match_does_not_displace_a_clearly_closer_paragraph() {
+    let source = Manuscript::new(&[(
+        "main.tex",
+        "\\section{North}\nabcdefghijklmnopqrst\n\\section{South}",
+    )]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    fs::write(
+        source.root(),
+        "\\section{North}\nWXYZefghijklmnopqrst\n\\section{South}\nZbcdefghijklmnopqrst",
+    )
+    .unwrap();
+    let v2 = reconcile_tex(&v1, scan_tex(source.root(), "v2")).unwrap();
+    assert_ne!(v2.snapshot.units[1].id, v1.snapshot.units[1].id);
+    assert_eq!(v2.snapshot.units[3].id, v1.snapshot.units[1].id);
+    assert!(v2
+        .latest_procedure()
+        .unwrap()
+        .changes
+        .iter()
+        .all(|change| { !change.rationale.contains("section paths broke a near tie") }));
+}
+
+#[test]
+fn broken_heading_remains_in_the_tree_and_its_id_is_pending_until_repair() {
+    let original = "\\section[Short]{A useful heading}\n\nBody text.\n\\section{Next}\nLater text.";
+    let source = Manuscript::new(&[("main.tex", original)]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    fs::write(source.root(), original.replacen("heading}", "heading", 1)).unwrap();
+    let damaged = scan_tex(source.root(), "v2");
+    assert!(!damaged.clean);
+    assert_eq!(
+        damaged.snapshot.units[0].heading.as_ref().unwrap().title,
+        None
+    );
+    assert!(damaged.snapshot.units[0].is_damaged());
+    assert!(damaged.snapshot.units[1..]
+        .iter()
+        .all(|unit| !unit.is_damaged()));
+
+    let v2 = reconcile_tex(&v1, damaged).unwrap();
+    assert_eq!(v2.snapshot.units[0].id, None);
+    assert!(v2.snapshot.units[1].section_path.is_empty());
+    let path = v2.snapshot.section_path(1).unwrap();
+    assert_eq!(path[0].level, tojihimo::HeadingLevel::Section);
+    assert_eq!(path[0].id, None);
+    assert_eq!(v2.snapshot.units[2].id, v1.snapshot.units[2].id);
+    assert!(v2.latest_procedure().unwrap().changes.iter().any(|change| {
+        change.after == [0] && matches!(change.resolution, Resolution::PendingDamage { .. })
+    }));
+
+    fs::write(source.root(), original).unwrap();
+    let v3 = reconcile_tex(&v2, scan_tex(source.root(), "v3")).unwrap();
+    assert_eq!(v3.snapshot.units[0].id, v1.snapshot.units[0].id);
+    assert_eq!(
+        v3.snapshot.units[1].section_path,
+        v1.snapshot.units[1].section_path
+    );
+}
+
+#[test]
+fn section_path_can_break_a_near_tie_when_a_new_section_is_inserted() {
+    let source = Manuscript::new(&[("main.tex", "\\section{Known place}\nabcdefghijklmnopqrst")]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    fs::write(
+        source.root(),
+        "\\section{Known place}\nXYcdefghijklmnopqrst\n\\section{New place}\nXbcdefghijklmnopqrst",
+    )
+    .unwrap();
+    let v2 = reconcile_tex(&v1, scan_tex(source.root(), "v2")).unwrap();
+    assert_eq!(v2.snapshot.units[1].id, v1.snapshot.units[1].id);
+    assert_ne!(v2.snapshot.units[3].id, v1.snapshot.units[1].id);
+    assert!(v2.latest_procedure().unwrap().changes.iter().any(|change| {
+        change.after == [1] && change.rationale.contains("section paths broke a near tie")
+    }));
+}
+
+#[test]
+fn identical_root_headings_remain_ambiguous() {
+    let source = Manuscript::new(&[("main.tex", "\\subsection{Repeated}\nBody text.")]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    assert!(v1.snapshot.units[0].section_path.is_empty());
+    assert!(matches!(
+        v1.snapshot.section_tree().as_slice(),
+        [tojihimo::SectionEntry::Heading { unit_index: 0, .. }]
+    ));
+    fs::write(
+        source.root(),
+        "\\subsection{Repeated}\nBody text.\n\\subsection{Repeated}",
+    )
+    .unwrap();
+    let v2 = reconcile_tex(&v1, scan_tex(source.root(), "v2")).unwrap();
+    assert!(v2.snapshot.units[0].id.is_none());
+    assert!(v2.snapshot.units[2].id.is_none());
+    assert!(v2.latest_procedure().unwrap().changes.iter().any(|change| {
+        change.after == [0, 2] && matches!(change.resolution, Resolution::Unresolved { .. })
+    }));
+}
+
+#[test]
+fn proof_note_carries_the_candidate_theorems_section_path() {
+    let source = Manuscript::new(&[(
+        "main.tex",
+        "\\section{Claims}\n\\begin{theorem}Claim.\\end{theorem}\n\\section{Proofs}\n\\begin{proof}Argument.\\end{proof}",
+    )]);
+    let v1 = initialize_tex(scan_tex(source.root(), "v1")).unwrap();
+    let notes = &v1.latest_procedure().unwrap().proof_notes;
+    assert_eq!(
+        notes[1].theorem_sections,
+        [tojihimo::TheoremSectionEvidence {
+            unit: 1,
+            section_path: vec![v1.snapshot.units[0].id.clone().unwrap()],
+        }]
+    );
 }

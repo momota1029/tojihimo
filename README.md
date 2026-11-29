@@ -14,7 +14,7 @@ The commands below run as written in an empty directory with `tojihimo` on
 commands create and then edit a sample manuscript.
 
 ```sh
-printf '%s\n' 'The first paragraph introduces the main result.' '' \
+printf '%s\n' '\section{Results}' 'The first paragraph introduces the main result.' '' \
   'The second paragraph stays the same.' > main.tex
 
 # Look at the units without creating a map.
@@ -24,7 +24,7 @@ tojihimo preview main.tex draft
 tojihimo init main.tex v1 v1.json
 
 # Edit the manuscript, then update. The prior file is only read.
-printf '%s\n' 'The first paragraph introduces the central result.' '' \
+printf '%s\n' '\section{Results}' 'The first paragraph introduces the central result.' '' \
   'The second paragraph stays the same.' > main.tex
 tojihimo update main.tex v2 v1.json v2.json
 
@@ -34,6 +34,9 @@ tojihimo update --strict main.tex v3 v2.json v3.json
 # Find the units overlapping bytes 0..60 of main.tex.
 tojihimo lookup v3.json main.tex 0 60 file
 tojihimo lookup v3.json main.tex 0 60 document
+
+# Print the section tree and unit IDs from this snapshot.
+tojihimo outline v3.json --units
 ```
 
 The synopsis is:
@@ -43,13 +46,18 @@ tojihimo init ROOT VERSION OUTPUT
 tojihimo update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
 tojihimo preview ROOT VERSION
 tojihimo lookup MAP SOURCE START END [file|document]
+tojihimo outline MAP [--units]
 ```
 
 `VERSION` names the new snapshot. For `update`, it must be nonempty and unused
 in the prior map, including its history. `--strict` goes directly after
-`update`. `update` and `lookup` read a published pair or a standalone source
-map. `lookup` accepts half-open UTF-8 byte ranges; see [Source map](#source-map)
-for the matching rules and both orders.
+`update`. `update`, `lookup`, and `outline` read a published pair or a standalone
+source map. `lookup` accepts half-open UTF-8 byte ranges. See [Source map](#source-map)
+for the matching rules and both orders. `outline` prints headings and `\appendix`
+markers in expanded document order, with indentation for nesting. Each heading
+shows the number of descendant units, including subheadings. `--units` also
+prints IDs for the other units, including any outside sections. Unassigned
+identities are displayed as pending.
 
 The exit status is `0` on success and `1` for every failure, including usage
 errors and a strict refusal. `preview` prints cards as JSON with scan
@@ -213,7 +221,7 @@ manuscript.
   Successful input commands are omitted from the expanded traversal.
   Every visited file's original text remains in `sources`.
 - Units in the document body (or a body-only fragment) are paragraphs,
-  theorem-like environments, proofs, and figures. Fragments preserve exact
+  theorem-like environments, proofs, figures, and headings. Fragments preserve exact
   source bytes, including line endings. Paragraphs end at blank lines,
   outer-level `\par`, headings, and unit boundaries. Comments, brace groups,
   inline math (`$...$` and `\(...\)`), display math (`$$...$$`, `\[...\]`,
@@ -248,6 +256,12 @@ manuscript.
   includes the wrapper in its range. TikZ code is opaque and internal blank
   lines stay within the diagram. The scanner reads literal `\input` and `\label` in
   diagrams outside skipped conditional branches and macro definitions.
+- Outer-level `\part` through `\subparagraph` each form a `heading` unit, including
+  starred forms. The heading owns the exact optional short title, required
+  title, and any immediately following literal `\label` declarations.
+  Whitespace and comments may intervene. Labels follow expanded input order.
+  An outer-level `\appendix` marks the start of appendix numbering in the
+  section tree without creating a unit.
 - Other syntax is kept as opaque typesetting detail. Unknown environments and
   commands, macro definitions, and conditional branches get informational
   diagnostics where encountered. Familiar typesetting commands and TikZ code
@@ -265,6 +279,9 @@ root yields an empty snapshot and a diagnostic at byte zero.
 
 For a live preview, the scanner continues after a local error. A missing input
 is skipped. Unclosed braces can recover at the next paragraph boundary.
+A heading with an unclosed argument remains visible as a damaged unit, with
+an absent title if the required argument could not be read. A later line-start
+heading, `\appendix`, `\par`, or `\end` can also bound the damage.
 An unclosed tracked environment can end at a blank-line-separated heading,
 the end of the document, or EOF. A later theorem or proof can also become
 its own unit when an earlier outer environment never closes. If the outer
@@ -332,7 +349,7 @@ Source paths are unique, nonempty, case-sensitive identifiers.
   Empty ranges are allowed. A repeated input can contribute the same
   physical range at multiple traversal positions. Traversal entries can
   also record material outside tracked units.
-- `units` lists paragraphs, theorems, proofs, and figures in order of their
+- `units` lists paragraphs, theorems, proofs, figures, and headings in order of their
   first traversal occurrence. Each unit's `spans` are strictly increasing,
   zero-based indices into `traversal`. A span occurrence belongs to at
   most one unit. A unit can span files and can contain repeated occurrences
@@ -359,8 +376,8 @@ Source paths are unique, nonempty, case-sensitive identifiers.
   excludes a nonempty span ending there. Both endpoints must be character
   boundaries. Each match gives `unit_index`, `kind`, `traversal_index`, `id` (null
   while pending), `span`, and the position of that span within its unit
-  (`unit_span_index`). It also includes the unit's `nested_blocks` when
-  present. A repeated input yields one match per occurrence. `LookupOrder::FileSource` (`file`) sorts by physical start and
+  (`unit_span_index`). It also includes the unit's `section_path` and any
+  `heading` or `nested_blocks` metadata. A repeated input yields one match per occurrence. `LookupOrder::FileSource` (`file`) sorts by physical start and
   end offsets, breaking ties in document order.
   `LookupOrder::ExpandedDocument` (`document`, the CLI default) sorts by
   position in the expanded traversal. The command queries the current
@@ -376,6 +393,32 @@ Source paths are unique, nonempty, case-sensitive identifiers.
   retains one participating ID, and the resulting snapshot lists each
   retired ID and its surviving ID in `merge_successors`. Earlier merge
   records remain in the historical snapshots where the merges occurred.
+
+### Sections
+
+A `heading` unit has a `heading` record with `level` (`part`, `chapter`,
+`section`, `subsection`, `subsubsection`, `paragraph`, or `subparagraph`),
+`starred`, `short_title`, `title`, and `labels`. Titles preserve the exact
+UTF-8 contents between their delimiters, including TeX commands and comments.
+The unit's spans cover the heading command, arguments, and attached labels in
+expanded source order. Heading labels participate in `Snapshot::label_targets`
+and `Snapshot::resolve_label`.
+
+Each unit's `section_path` lists assigned enclosing heading IDs, outermost
+first. An omitted path is empty. A heading's path excludes itself. Each heading nests under the nearest
+open heading of a higher level, or sits at the root when none is open. Level
+gaps need no synthetic headings. Units before the first heading have empty
+paths. Pending headings stay in the tree, and their IDs are omitted from the
+stored paths until assigned. The snapshot's `appendix_markers` are traversal
+indices of literal `\appendix` occurrences. All subsequent headings are in
+the appendix. The marker leaves the current hierarchy intact.
+
+`Snapshot::section_tree()` returns heading nodes, other units, and appendix
+markers in expanded order. `Snapshot::section_path(unit_index)`, lookup hits,
+and preview cards describe the path with each ancestor's ID, level, and title.
+An unassigned ancestor has a null ID. Preview scans without a prior map, so
+all heading IDs in a preview are null. Snapshot validation checks that
+stored paths agree with the heading levels, markers, and traversal order.
 
 ### Nested blocks
 
@@ -446,10 +489,11 @@ snapshots that supply its source ranges and exact before and after text.
 Each change has ordered, zero-based unit indices in `before` and `after`,
 a `rationale`, `review_status`, and `resolution`.
 
-- `resolved` has a `kind` of `move`, `edit`, `move_and_edit`, `split`,
-  `merge`, `insert`, or `delete`. The kind defines the allowed reference
-  counts and ID relationships. Insertions have an empty `before` and
-  deletions have an empty `after`.
+- `resolved` has a `kind` of `retain`, `move`, `edit`, `move_and_edit`,
+  `split`, `merge`, `insert`, or `delete`. The kind defines the allowed
+  reference counts and ID relationships. `retain` records the evidence for
+  an unchanged unit whose identity needed the section tie-break. Insertions
+  have an empty `before` and deletions have an empty `after`.
 - `unresolved` keeps target identities unassigned and review `pending`.
   Each candidate gives alternative `before` and `after` references
   within the change and explains its rationale. An empty candidate list
@@ -480,8 +524,10 @@ indices in the target snapshot. Each note includes available reference
 keys, an immediate neighboring candidate when present, and the nearest
 candidate on either side in source order. It also lists candidates
 recorded in unresolved proof relations. Theorem notes collect reference
-keys from nearby or explicitly suggested unlinked proofs. Readers can
-use the hints to make a decision.
+keys from nearby or explicitly suggested unlinked proofs. A proof note's
+optional `theorem_sections` lists the target unit index and assigned heading
+IDs for candidates with a section path. Readers can use the hints to make a
+decision.
 
 ### History and validation
 
@@ -540,7 +586,15 @@ Candidates are kept through 50% cost; only pairs below 45% can carry mass.
 A one-to-one match requires at most 30% whole-text distance and transported
 mass covering at least 70% of each side. Every competing pair that shares
 either unit must carry no mass and trail by more than five percentage points
-in both cost and whole-text distance. A split or merge requires at most 30%
+in both cost and whole-text distance. As a tie-break, a pair with the same
+nonempty section path can win a near tie when a competing match belongs to a
+different section. The competing costs and whole-text distances must both be
+within five points, and the pair must win at both endpoints and still meet the
+one-to-one distance and coverage thresholds. Confidently reconciled headings
+can supply section evidence for descendants in the same update. The procedure
+records when the hint is used.
+
+A split or merge requires at most 30%
 distance between the single unit and the combined fragments, at least 70%
 transport coverage of the single unit and of each fragment, and a
 participant whose supported share leads by more than five percentage points
@@ -599,8 +653,10 @@ updates.
 ### Compatibility
 
 Any `format_version` other than 2, including version 1, is rejected. Damage
-ranges, pending identity records, `tex_scan`, and the `figure` unit kind are
-part of version 2. Earlier version 2 artifacts still deserialize. An older
+ranges, pending identity records, `tex_scan`, the `figure` and `heading` unit
+kinds, and section paths and appendix markers are part of version 2. Earlier
+version 2 artifacts still deserialize, with empty section paths and no heading
+units. Updating them from TeX adds heading identities. An older
 `unresolved` record with no `stale` field is historical evidence and carries no explicit reservation.
 Readers that predate the extended fields or resolution states can reject
 new artifacts that use them. Earlier damage readers may also require an

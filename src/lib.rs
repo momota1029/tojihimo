@@ -7,11 +7,13 @@ mod nested;
 mod proof_report;
 pub mod publication;
 pub mod reconciliation;
+mod sections;
 pub mod tex;
 mod validation;
 
 pub use lookup::{LookupMatch, LookupOrder};
 pub use nested::{LabelTarget, NestedBlock, NestedBlockKind, NestedFragment};
+pub use sections::{Heading, HeadingLevel, SectionEntry, SectionPathEntry};
 
 use std::collections::BTreeMap;
 
@@ -173,6 +175,7 @@ pub enum UnitKind {
     Theorem,
     Proof,
     Figure,
+    Heading,
 }
 
 /// The recorded basis for relating a proof to a theorem.
@@ -230,6 +233,12 @@ pub struct Unit {
         with = "nested::block_records"
     )]
     pub nested_blocks: Vec<NestedBlock>,
+    /// Section command metadata for a heading unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<Heading>,
+    /// Assigned IDs of enclosing headings, from outermost to innermost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_path: Vec<PermanentId>,
     /// Optional extension data keyed by annotation name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub annotations: BTreeMap<String, Value>,
@@ -253,6 +262,9 @@ pub struct Snapshot {
     pub units: Vec<Unit>,
     /// IDs retired by merges leading to this snapshot.
     pub merge_successors: Vec<MergeSuccessor>,
+    /// Traversal positions of literal appendix commands, in document order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appendix_markers: Vec<usize>,
 }
 
 impl Snapshot {
@@ -290,6 +302,8 @@ pub enum ReviewStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
+    /// An unchanged unit whose identity required correspondence evidence.
+    Retain,
     Move,
     Edit,
     MoveAndEdit,
@@ -392,6 +406,17 @@ pub struct ProofNote {
     pub adjacent: Option<usize>,
     pub nearby_candidates: Vec<usize>,
     pub recorded_candidates: Vec<usize>,
+    /// Enclosing headings for theorem candidates that have an assigned section path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theorem_sections: Vec<TheoremSectionEvidence>,
+}
+
+/// Section context for a theorem unit or a unit containing a nested theorem.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TheoremSectionEvidence {
+    pub unit: usize,
+    pub section_path: Vec<PermanentId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

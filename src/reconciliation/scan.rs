@@ -214,6 +214,8 @@ pub(super) fn prepare(scan: ScannedSnapshot) -> Result<PreparedScan, String> {
             proof_of: None,
             annotations: BTreeMap::new(),
             nested_blocks: Vec::new(),
+            heading: None,
+            section_path: Vec::new(),
         });
         evidence.push(unit.proof_of);
     }
@@ -232,6 +234,7 @@ pub(super) fn prepare(scan: ScannedSnapshot) -> Result<PreparedScan, String> {
         traversal: scan.traversal,
         units,
         merge_successors: Vec::new(),
+        appendix_markers: Vec::new(),
     };
     rebuild_range_index(&mut snapshot);
     snapshot
