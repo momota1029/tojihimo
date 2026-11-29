@@ -4,6 +4,8 @@
 
 mod lookup;
 mod nested;
+#[cfg(test)]
+mod performance;
 mod proof_report;
 pub mod publication;
 pub mod reconciliation;

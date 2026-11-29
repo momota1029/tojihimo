@@ -4,6 +4,14 @@ use crate::{Candidate, PermanentId, Snapshot, Unit};
 
 use super::transport;
 
+mod distance;
+#[cfg(test)]
+mod legacy;
+#[cfg(test)]
+mod tests;
+
+use distance::{Alphabet, Scratch, TextProfile};
+
 const SCALE: i64 = 10_000;
 const CONFIRM_DISTANCE: i64 = 3_000;
 const UNMATCHED_COST: i64 = 4_500;
@@ -171,6 +179,8 @@ pub(super) fn correspondences(
         replay_in_order,
         forced,
     } = options;
+    #[cfg(test)]
+    let timer = crate::performance::time("exact matching and target text");
     let target_texts = texts(target);
     let new: Vec<_> = target_texts.iter().collect();
     if replay_in_order
@@ -215,6 +225,8 @@ pub(super) fn correspondences(
         blocked,
         &mut assigned,
     ));
+    #[cfg(test)]
+    drop(timer);
     // A unit-side baseline has no prior physical coordinates to project damage onto.
     let conservative;
     let blocked = if exact_only {
@@ -229,23 +241,17 @@ pub(super) fn correspondences(
     let old_mass: Vec<_> = old.iter().map(|text| text.mass()).collect();
     let new_mass: Vec<_> = new.iter().map(|text| text.mass()).collect();
 
-    let mut pairs = Vec::new();
+    #[cfg(test)]
+    let timer = crate::performance::time("distance matrix");
+    let mut pairs = candidate_pairs(base, old, &target.units, &new, &assigned);
     let mut adjacent = vec![Vec::new(); assigned.len()];
-    for (left, old_text) in old.iter().enumerate().filter(|(i, _)| !assigned[*i]) {
-        for (right, new_text) in new.iter().enumerate() {
-            if assigned[old.len() + right] || base[left].kind != target.units[right].kind {
-                continue;
-            }
-            let whole = whole_distance(&old_text.normalized, &new_text.normalized);
-            let cost = whole.min(fragment_cost(old_text, new_text));
-            if cost <= CANDIDATE_DISTANCE {
-                adjacent[left].push(pairs.len());
-                adjacent[old.len() + right].push(pairs.len());
-                pairs.push(Pair::new(left, right, whole, cost));
-            }
-        }
+    for (index, pair) in pairs.iter().enumerate() {
+        adjacent[pair.old].push(index);
+        adjacent[old.len() + pair.new].push(index);
     }
 
+    #[cfg(test)]
+    drop(timer);
     let eligible = |pair: &Pair| !blocked[pair.old] && !blocked[old.len() + pair.new];
     transport::solve(&old_mass, &new_mass, &mut pairs, UNMATCHED_COST, eligible);
     for (index, pair) in pairs.iter().enumerate() {
@@ -360,6 +366,8 @@ pub(super) fn correspondences(
         });
     }
 
+    #[cfg(test)]
+    let _timer = crate::performance::time("components and split/merge");
     for node in 0..assigned.len() {
         if !assigned[node] {
             let component = Component::collect(node, &mut assigned, &adjacent, &pairs, old.len());
@@ -367,6 +375,57 @@ pub(super) fn correspondences(
         }
     }
     matches
+}
+
+fn candidate_pairs(
+    base: &[&Unit],
+    old: &[&Text],
+    target: &[Unit],
+    new: &[&Text],
+    assigned: &[bool],
+) -> Vec<Pair> {
+    #[cfg(test)]
+    if crate::performance::legacy_matcher() {
+        return legacy::candidate_pairs(base, old, target, new, assigned);
+    }
+
+    let old_remaining = old.iter().enumerate().filter(|(i, _)| !assigned[*i]);
+    let new_remaining = new
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !assigned[old.len() + *i]);
+    if old_remaining.clone().next().is_none() || new_remaining.clone().next().is_none() {
+        return Vec::new();
+    }
+
+    let mut alphabet = Alphabet::default();
+    let old_encoded: Vec<_> = old_remaining
+        .map(|(index, text)| (index, alphabet.encode(&text.normalized)))
+        .collect();
+    let new_encoded: Vec<_> = new_remaining
+        .map(|(index, text)| (index, alphabet.encode(&text.normalized)))
+        .collect();
+    let mut by_kind = HashMap::<_, Vec<_>>::new();
+    for (index, encoded) in new_encoded {
+        by_kind
+            .entry(target[index].kind)
+            .or_default()
+            .push((index, TextProfile::new(encoded, alphabet.size())));
+    }
+
+    let mut pairs = Vec::new();
+    let mut scratch = Scratch::default();
+    for (left, encoded) in old_encoded {
+        if let Some(remaining) = by_kind.get(&base[left].kind) {
+            let profile = TextProfile::new(encoded, alphabet.size());
+            for (right, other) in remaining {
+                if let Some((whole, cost)) = profile.scores(other, &mut scratch) {
+                    pairs.push(Pair::new(left, *right, whole, cost));
+                }
+            }
+        }
+    }
+    pairs
 }
 
 fn heading_anchors<'a>(
@@ -512,12 +571,15 @@ impl<'a> Component<'a> {
                 let single = *single;
                 let split = self.before.len() == 1;
                 let (one, other) = if split { (old, new) } else { (new, old) };
-                let distance = group_distance(one[single], many.iter().map(|&index| other[index]));
-                let total: usize = self.pairs.iter().map(|pair| pair.flow).sum();
                 let nominal: usize = many.iter().map(|&index| other[index].mass()).sum();
                 let whole = one[single].mass();
-                if distance <= CANDIDATE_DISTANCE && covered(nominal.min(whole), nominal.max(whole))
-                {
+                if let Some(distance) = group_score(
+                    one[single],
+                    other,
+                    many,
+                    covered(nominal.min(whole), nominal.max(whole)),
+                ) {
+                    let total: usize = self.pairs.iter().map(|pair| pair.flow).sum();
                     let rationale = format!(
                         "Combined text distance {}% and {} transported characters.",
                         percent(distance),
@@ -609,62 +671,19 @@ fn percent(score: i64) -> String {
     format!("{}.{:02}", score / 100, score % 100)
 }
 
-fn whole_distance(a: &[char], b: &[char]) -> i64 {
-    ratio(edit_distance(a, b, false), a.len().max(b.len()))
-}
-
-fn fragment_cost(a: &Text, b: &Text) -> i64 {
-    let mut short = a.normalized.as_slice();
-    let mut long = b.normalized.as_slice();
-    if short.len() > long.len() {
-        std::mem::swap(&mut short, &mut long);
+fn group_score(whole: &Text, texts: &[&Text], indices: &[usize], coverage: bool) -> Option<i64> {
+    #[cfg(test)]
+    if crate::performance::legacy_matcher() {
+        let score = legacy::group_distance(whole, indices.iter().map(|&index| texts[index]));
+        return (coverage && score <= CANDIDATE_DISTANCE).then_some(score);
     }
-    if short.is_empty() || ratio(short.len(), long.len()) > 8_500 {
-        return SCALE;
-    }
-    ratio(edit_distance(short, long, true), short.len()) + FRAGMENT_PENALTY
-}
 
-fn group_distance<'a>(whole: &Text, fragments: impl Iterator<Item = &'a Text> + Clone) -> i64 {
-    let joined: Vec<_> = fragments
-        .clone()
-        .flat_map(|text| text.normalized.iter().copied())
+    if !coverage {
+        return None;
+    }
+    let fragments: Vec<_> = indices
+        .iter()
+        .map(|&index| texts[index].normalized.as_slice())
         .collect();
-    let spaced = fragments
-        .map(|text| text.normalized.as_slice())
-        .collect::<Vec<_>>()
-        .join(&' ');
-    whole_distance(&whole.normalized, &joined).min(whole_distance(&whole.normalized, &spaced))
-}
-
-fn edit_distance(a: &[char], b: &[char], substring: bool) -> usize {
-    if a == b {
-        return 0;
-    }
-    let (a, b) = if !substring && a.len() < b.len() {
-        (b, a)
-    } else {
-        (a, b)
-    };
-    let mut row: Vec<_> = if substring {
-        vec![0; b.len() + 1]
-    } else {
-        (0..=b.len()).collect()
-    };
-    for (index, left) in a.iter().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = index + 1;
-        for (column, right) in b.iter().enumerate() {
-            let above = row[column + 1];
-            row[column + 1] = (diagonal + usize::from(left != right))
-                .min(above + 1)
-                .min(row[column] + 1);
-            diagonal = above;
-        }
-    }
-    if substring {
-        row.into_iter().min().unwrap_or(0)
-    } else {
-        row[b.len()]
-    }
+    distance::group_score(&whole.normalized, &fragments)
 }

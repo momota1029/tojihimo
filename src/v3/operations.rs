@@ -105,8 +105,12 @@ fn refresh_with_rng(
     root: &Path,
     random: impl FnMut() -> Result<[u8; 6], String>,
 ) -> Result<(Reconciled, Patch), String> {
+    #[cfg(test)]
+    let timer = crate::performance::time("v3 compose and baseline");
     let composed = compose(map, patch)?;
     let mut baseline = matching_baseline(composed, patch);
+    #[cfg(test)]
+    drop(timer);
     let scan = prepare_scan(root)?;
     let mut decisions = BTreeMap::new();
     let mut diagnostics = Vec::new();
@@ -227,6 +231,8 @@ pub(super) fn allocate_id(
 }
 
 fn prepare_scan(root: &Path) -> Result<PreparedScan, String> {
+    #[cfg(test)]
+    let _timer = crate::performance::time("scan and preparation");
     let scan = scan_tex(root, "current");
     if scan.is_skipped() {
         return Err(format!("{}: latexdiff output, not scanned", root.display()));
@@ -406,6 +412,8 @@ fn diff_with_hint(
     current: &Reconciled,
     previous: Option<&Patch>,
 ) -> Result<Patch, String> {
+    #[cfg(test)]
+    let _timer = crate::performance::time("v3 diff");
     map.validate()?;
     let target = SnapshotRecords::new(&current.snapshot);
     let after: Vec<_> = current

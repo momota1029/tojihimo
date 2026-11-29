@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use super::matching::Pair;
 
@@ -19,32 +19,114 @@ pub(super) fn solve(
     unmatched_cost: i64,
     eligible: impl Fn(&Pair) -> bool,
 ) {
+    #[cfg(test)]
+    let _timer = crate::performance::time("transport");
+    let edges: Vec<_> = pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pair)| (pair.cost < unmatched_cost && eligible(pair)).then_some(i))
+        .collect();
+    let mass = Mass {
+        old: old_mass,
+        new: new_mass,
+    };
+    #[cfg(test)]
+    if crate::performance::legacy_matcher() {
+        let old: Vec<_> = (0..old_mass.len()).collect();
+        let new: Vec<_> = (0..new_mass.len()).collect();
+        solve_component(mass, pairs, &edges, &old, &new, unmatched_cost);
+        return;
+    }
+
+    if edges.is_empty() {
+        return;
+    }
+
     let new_start = old_mass.len();
-    let source = new_start + new_mass.len();
+    let mut sets = DisjointSets::new(new_start + new_mass.len());
+    for &i in &edges {
+        let pair = &pairs[i];
+        sets.join(pair.old, new_start + pair.new);
+    }
+    let mut by_component = HashMap::<_, Vec<_>>::new();
+    for i in edges {
+        by_component
+            .entry(sets.root(pairs[i].old))
+            .or_default()
+            .push(i);
+    }
+    for edges in by_component.values() {
+        if let [i] = edges.as_slice() {
+            let pair = &mut pairs[*i];
+            pair.flow = mass.capacity(pair);
+            continue;
+        }
+
+        // Source arcs retain old-unit order and each vertex retains its arc order.
+        // The global FIFO search restricted to a component visits its vertices in
+        // the same order: there is no negative residual cycle through the source,
+        // and the sink is never expanded.
+        // Augmentations in other components therefore only delay this component.
+        let mut old: Vec<_> = edges.iter().map(|&i| pairs[i].old).collect();
+        let mut new: Vec<_> = edges.iter().map(|&i| pairs[i].new).collect();
+        old.sort_unstable();
+        old.dedup();
+        new.sort_unstable();
+        new.dedup();
+        solve_component(mass, pairs, edges, &old, &new, unmatched_cost);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mass<'a> {
+    old: &'a [usize],
+    new: &'a [usize],
+}
+
+impl Mass<'_> {
+    fn capacity(self, pair: &Pair) -> usize {
+        self.old[pair.old].min(self.new[pair.new])
+    }
+}
+
+fn solve_component(
+    mass: Mass<'_>,
+    pairs: &mut [Pair],
+    edges: &[usize],
+    old: &[usize],
+    new: &[usize],
+    unmatched_cost: i64,
+) {
+    let new_start = old.len();
+    let source = new_start + new.len();
     let sink = source + 1;
     let mut graph: Vec<Vec<Arc>> = (0..=sink).map(|_| Vec::new()).collect();
 
-    let arcs: Vec<_> = pairs
+    let arcs: Vec<_> = edges
         .iter()
-        .map(|pair| {
-            (pair.cost < unmatched_cost && eligible(pair)).then(|| {
-                let from = pair.old;
-                let to = new_start + pair.new;
-                let index = graph[from].len();
-                let capacity = old_mass[pair.old].min(new_mass[pair.new]);
-                add_arc(&mut graph, from, to, capacity, pair.cost - unmatched_cost);
-                (from, index)
-            })
+        .map(|&i| {
+            let pair = &pairs[i];
+            let from = old.binary_search(&pair.old).unwrap();
+            let to = new_start + new.binary_search(&pair.new).unwrap();
+            let index = graph[from].len();
+            add_arc(
+                &mut graph,
+                from,
+                to,
+                mass.capacity(pair),
+                pair.cost - unmatched_cost,
+            );
+            (from, index)
         })
         .collect();
-    for (index, &mass) in old_mass.iter().enumerate() {
-        if !graph[index].is_empty() {
-            add_arc(&mut graph, source, index, mass, 0);
+    for (node, &index) in old.iter().enumerate() {
+        if !graph[node].is_empty() {
+            add_arc(&mut graph, source, node, mass.old[index], 0);
         }
     }
-    for (index, &mass) in new_mass.iter().enumerate() {
-        if !graph[new_start + index].is_empty() {
-            add_arc(&mut graph, new_start + index, sink, mass, 0);
+    for (node, &index) in new.iter().enumerate() {
+        if !graph[new_start + node].is_empty() {
+            add_arc(&mut graph, new_start + node, sink, mass.new[index], 0);
         }
     }
 
@@ -64,11 +146,43 @@ pub(super) fn solve(
         }
     }
 
-    for (pair, arc) in pairs.iter_mut().zip(arcs) {
-        if let Some((from, index)) = arc {
-            let arc = &graph[from][index];
-            pair.flow = graph[arc.to][arc.reverse].capacity;
+    for (&edge, (from, index)) in edges.iter().zip(arcs) {
+        let arc = &graph[from][index];
+        pairs[edge].flow = graph[arc.to][arc.reverse].capacity;
+    }
+}
+
+struct DisjointSets {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl DisjointSets {
+    fn new(count: usize) -> Self {
+        Self {
+            parent: (0..count).collect(),
+            size: vec![1; count],
         }
+    }
+
+    fn root(&mut self, mut node: usize) -> usize {
+        while self.parent[node] != node {
+            self.parent[node] = self.parent[self.parent[node]];
+            node = self.parent[node];
+        }
+        node
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (mut a, mut b) = (self.root(a), self.root(b));
+        if a == b {
+            return;
+        }
+        if self.size[a] < self.size[b] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        self.parent[b] = a;
+        self.size[a] += self.size[b];
     }
 }
 
@@ -130,6 +244,39 @@ fn saving_path(graph: &[Vec<Arc>], source: usize, sink: usize) -> Option<Vec<(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_preserves_every_edge_flow_in_tied_residual_networks() {
+        use crate::performance::{with_legacy, Rng};
+
+        let mut rng = Rng(0x681c_713d_22ef_49ac);
+        for case in 0..512 {
+            let old: Vec<_> = (0..12).map(|_| 1 + rng.next(8)).collect();
+            let new: Vec<_> = (0..12).map(|_| 1 + rng.next(8)).collect();
+            let mut edges = Vec::new();
+            for a in 0..old.len() {
+                for b in 0..new.len() {
+                    if (a % 3 == b % 3 || case % 7 == 0) && rng.next(3) != 0 {
+                        edges.push((a, b, rng.next(5) as i64));
+                    }
+                }
+            }
+            for i in (1..edges.len()).rev() {
+                edges.swap(i, rng.next(i + 1));
+            }
+            let run = || {
+                let mut pairs: Vec<_> = edges
+                    .iter()
+                    .map(|&(a, b, cost)| Pair::new(a, b, cost, cost))
+                    .collect();
+                solve(&old, &new, &mut pairs, 4, |pair| {
+                    (pair.old + pair.new + case) % 5 != 0
+                });
+                pairs.into_iter().map(|pair| pair.flow).collect::<Vec<_>>()
+            };
+            assert_eq!(run(), with_legacy(run), "case {case}");
+        }
+    }
 
     #[test]
     fn reroutes_a_locally_cheaper_edge_and_leaves_unrelated_mass_unmatched() {

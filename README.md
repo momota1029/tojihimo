@@ -764,6 +764,26 @@ records. Moves are recorded for source-path changes and relative order
 inversions among confirmed one-to-one units. Byte offsets can also shift as
 a consequence of nearby edits.
 
+The matcher indexes the remaining units by kind and visits pairs in the
+same order as a full scan. A length difference and the surplus character
+counts give lower bounds on whole-text distance. For fragment matching,
+the smaller unit's surplus is measured against all characters in the larger
+unit, which bounds the distance to any substring. Characters can share
+count buckets, which can only weaken these bounds. Rejection accounts for
+the same integer rounding and checks both routes to the candidate threshold.
+Exact distances use bit-parallel Levenshtein dynamic programming with an
+early exit when the remaining characters cannot reach the threshold. A
+retained fragment candidate still gets its exact whole-text score for
+comparison with competing pairs.
+
+Transport solves each connected component of eligible edges independently,
+keeping the original source and edge order within the component to
+preserve tied flows. Split and merge checks compare the same joined texts
+with and without spaces after checking the required size coverage. Pairs
+can qualify across arbitrarily distant sections, and section evidence can
+still break eligible near ties. See the
+[handoff benchmark](docs/handoff.md#照合の性能) for timings and reproduction.
+
 A reviewed `decided` link takes precedence over automatic links when both
 the theorem and proof have confirmed one-to-one continuations. It retains its
 author and rationale. If the decided theorem has no direct continuation, a

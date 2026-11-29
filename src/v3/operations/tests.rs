@@ -392,3 +392,31 @@ fn import_carries_decisions_nested_offsets_and_v2_merge_lineage() {
     let c = Reconciled::from_v2(&v2).unwrap();
     assert_eq!(compose(&a, &diff(&a, &c).unwrap()).unwrap(), imported);
 }
+
+#[test]
+fn refreshed_patch_serializes_identically_to_legacy_matching() {
+    let manuscript = Manuscript::new();
+    manuscript.write(
+        "\\section{One}\n\nRepeated note.\n\n\
+        αααααααααααααααααααα文文文文文文\n\n\
+        \\section{Two}\n\nRepeated note.\n\nAn independent paragraph.\n",
+    );
+    let map = manuscript.confirmed();
+    let saved = Patch::empty(&map).unwrap();
+    manuscript.write(
+        "\\section{Two}\n\nRepeated note.\n\n\
+        A new observation.\n\n\\section{One}\n\nRepeated note.\n\n\
+        αααααααααααααααααααα\n\n文文文文文文\n",
+    );
+    let run = || {
+        let mut id = 0u64;
+        let (current, patch) = refresh_with_rng(&map, &saved, &manuscript.root, || {
+            id += 1;
+            Ok(id.to_be_bytes()[2..].try_into().unwrap())
+        })
+        .unwrap();
+        serde_json::to_vec(&(current.snapshot(), current.procedure(), patch)).unwrap()
+    };
+    let legacy = crate::performance::with_legacy(run);
+    assert_eq!(run(), legacy);
+}

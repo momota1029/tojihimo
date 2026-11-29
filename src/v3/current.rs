@@ -78,6 +78,8 @@ pub fn current(
     root: impl AsRef<Path>,
 ) -> Result<CurrentView, String> {
     let (reconciled, patch) = refresh(map, saved, root)?;
+    #[cfg(test)]
+    let _timer = crate::performance::time("v3 current view");
     let diagnostics = reconciled.diagnostics().to_vec();
     let snapshot = reconciled.snapshot;
     let old: HashMap<_, _> = map.units.iter().map(|unit| (&unit.id, unit)).collect();
