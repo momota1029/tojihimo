@@ -420,7 +420,7 @@ fn carries_applicable_decisions_and_reports_proofs_and_theorems_separately() {
         assert_eq!(current.snapshot.units[2].proof_of, Some(decided.clone()));
         assert_eq!(
             current.history.last().unwrap().snapshot.units[1].proof_of,
-            Some(decided)
+            Some(decided.clone())
         );
         let notes = &current.history.last().unwrap().procedure.proof_notes;
         assert_eq!(notes.len(), 2);
@@ -440,13 +440,7 @@ fn carries_applicable_decisions_and_reports_proofs_and_theorems_separately() {
             theorem: 1,
         });
         let conflict = reconcile(&old, scan).unwrap();
-        assert_eq!(
-            conflict.snapshot.units[2].proof_of,
-            Some(ProofRelation::Unresolved {
-                ref_keys: vec!["thm:other".into()],
-                candidate_theorems: vec![0, 1],
-            })
-        );
+        assert_eq!(conflict.snapshot.units[2].proof_of, Some(decided));
     }
 }
 

@@ -55,6 +55,8 @@ struct ProofHintRecord {
     hints: ProofHints,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lists: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unparsed_reference: bool,
 }
 
 impl Unit {
@@ -128,7 +130,7 @@ impl ScanResult {
                 .any(|diagnostic| diagnostic.kind == DiagnosticKind::SkippedLatexdiff)
     }
 
-    /// Resolve literal proof-title references by unit index in the expanded document.
+    /// Resolve proof-title references or immediate adjacency by unit index.
     /// The returned vector has one entry per unit in the snapshot.
     pub fn proof_relations(&self) -> Vec<Option<ScannedProofRelation>> {
         let mut labels = BTreeMap::<&str, Vec<(usize, Vec<usize>)>>::new();
@@ -143,12 +145,27 @@ impl ScanResult {
         self.snapshot
             .units
             .iter()
-            .map(|unit| {
+            .enumerate()
+            .map(|(index, unit)| {
                 if unit.kind != UnitKind::Proof {
                     return None;
                 }
-                let ProofHintRecord { hints, lists } =
-                    serde_json::from_value(unit.annotations.get(PROOF_HINTS)?.clone()).ok()?;
+                let ProofHintRecord {
+                    hints,
+                    lists,
+                    unparsed_reference,
+                } = serde_json::from_value(unit.annotations.get(PROOF_HINTS)?.clone()).ok()?;
+                let adjacent = hints.adjacent_theorem.filter(|&theorem| {
+                    index.checked_sub(1) == Some(theorem)
+                        && self.snapshot.units[theorem].kind == UnitKind::Theorem
+                });
+                if hints.ref_keys.is_empty() && !unparsed_reference && !unit.is_damaged() {
+                    if let Some(theorem) =
+                        adjacent.filter(|&theorem| !self.snapshot.units[theorem].is_damaged())
+                    {
+                        return Some(ScannedProofRelation::AdjacentImmediatelyAfter { theorem });
+                    }
+                }
                 let ambiguous_list = lists.iter().any(|keys| {
                     let mut matches = keys.iter().filter(|key| labels.contains_key(key.as_str()));
                     matches
@@ -169,7 +186,7 @@ impl ScanResult {
                 if let (Some(label), Some((theorem, path)), false) = (
                     first_match,
                     candidates.first().filter(|_| candidates.len() == 1),
-                    duplicate_label || ambiguous_list,
+                    duplicate_label || ambiguous_list || unparsed_reference,
                 ) {
                     if !unit.is_damaged() && !self.snapshot.units[*theorem].is_damaged() {
                         return Some(if path.is_empty() {
@@ -191,6 +208,7 @@ impl ScanResult {
                     candidate_theorems: candidates
                         .into_iter()
                         .map(|(unit, _)| *unit)
+                        .chain(adjacent)
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect(),

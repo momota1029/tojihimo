@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::validation::StaleOrigin;
 use crate::{Change, ProofRelation, Resolution, Snapshot, UnitKind};
@@ -14,6 +14,7 @@ pub(super) fn reconcile_proofs(
     continuations: &[Option<usize>],
     changes: &[Change],
 ) {
+    let mut adjacent_claims = HashSet::new();
     for (index, evidence) in evidence.iter().enumerate() {
         let Some(evidence) = evidence else { continue };
         let damaged_link = damaged[index]
@@ -23,11 +24,17 @@ pub(super) fn reconcile_proofs(
                 ScannedProofRelation::NestedReference { unit, .. } => damaged[*unit],
                 ScannedProofRelation::Unresolved { .. } => false,
             };
-        target.units[index].proof_of = Some(if damaged_link {
+        let mut relation = if damaged_link {
             evidence.unresolved(&target.units[index])
         } else {
             evidence.materialize(target, index)
-        });
+        };
+        if let ProofRelation::AdjacentImmediatelyAfter { theorem_id } = &relation {
+            if !adjacent_claims.insert(theorem_id.clone()) {
+                relation = evidence.unresolved(&target.units[index]);
+            }
+        }
+        target.units[index].proof_of = Some(relation);
     }
 
     let old_indices: HashMap<_, _> = origins
@@ -67,37 +74,33 @@ pub(super) fn reconcile_proofs(
             continue;
         };
 
+        let prior_theorem = old_indices.get(theorem_id).copied();
+        if prior_theorem.and_then(|old| continuations[old]).is_some() {
+            target.units[proof].proof_of = Some(decision.clone());
+            continue;
+        }
+
         let scanned = evidence[proof].as_ref();
-        if matches!(scanned, Some(ScannedProofRelation::NestedReference { .. })) {
+        if matches!(scanned, Some(ScannedProofRelation::NestedReference { .. }))
+            || matches!(
+                target.units[proof].proof_of,
+                Some(ProofRelation::Reference { .. })
+            )
+        {
             continue;
         }
         let (ref_keys, mut candidates) = scanned
             .map(|relation| relation.proof_evidence(&target.units[proof]))
             .unwrap_or_default();
-        let prior_theorem = old_indices.get(theorem_id).copied();
-        if let Some(theorem) = prior_theorem.and_then(|old| continuations[old]) {
-            if ref_keys.is_empty() || candidates.contains(&theorem) {
-                target.units[proof].proof_of = Some(decision.clone());
-                continue;
-            }
-            candidates.push(theorem);
-        } else {
-            if matches!(
-                target.units[proof].proof_of,
-                Some(ProofRelation::Reference { .. })
-            ) {
-                continue;
-            }
-            if let Some(old) = prior_theorem {
-                let old = origins[old];
-                let local = old.snapshot.version == base.version;
-                let change = if local {
-                    local_changes[old.index]
-                } else {
-                    stale_changes.get(theorem_id).copied()
-                };
-                candidates.extend(theorem_candidates(change, old.index, local, theorem_id));
-            }
+        if let Some(old) = prior_theorem {
+            let old = origins[old];
+            let local = old.snapshot.version == base.version;
+            let change = if local {
+                local_changes[old.index]
+            } else {
+                stale_changes.get(theorem_id).copied()
+            };
+            candidates.extend(theorem_candidates(change, old.index, local, theorem_id));
         }
         candidates.sort_unstable();
         candidates.dedup();

@@ -830,9 +830,10 @@ impl Parser {
         &self,
         title: Range<usize>,
         labels: bool,
-    ) -> Result<Vec<Vec<String>>, TexDiagnostic> {
-        let mut groups = Vec::new();
+        groups: &mut Vec<Vec<String>>,
+    ) -> Result<(), TexDiagnostic> {
         let mut title = self.input.tokens[title].iter().copied().peekable();
+        let mut unresolved = None;
         while let Some(token) = title.next() {
             if token.kind != Kind::Command {
                 continue;
@@ -843,37 +844,47 @@ impl Parser {
                 (false, "\\cref" | "\\Cref" | "\\labelcref" | "\\cpageref" | "\\Cpageref") => true,
                 _ => continue,
             };
-            while title.peek().is_some_and(|token| token.kind.is_trivia()) {
-                title.next();
-            }
-            if title
-                .peek()
-                .is_some_and(|&token| self.input.text(token) == "*")
-                && !labels
-            {
-                title.next();
-                while title.peek().is_some_and(|token| token.kind.is_trivia()) {
-                    title.next();
+            let mut argument = title.clone();
+            let keys = (|| {
+                while argument.peek().is_some_and(|token| token.kind.is_trivia()) {
+                    argument.next();
                 }
-            }
-            if !title
-                .next()
-                .is_some_and(|token| token.kind == Kind::OpenBrace)
-            {
-                return Err(
-                    self.incomplete(token, format!("expected a braced argument for {command}"))
-                );
-            }
-            let mut value = String::new();
-            for part in title.by_ref() {
-                if part.kind == Kind::CloseBrace {
-                    groups.push(self.split_keys(token, &value, multiple)?);
-                    break;
+                if !labels
+                    && argument
+                        .peek()
+                        .is_some_and(|&part| self.input.text(part) == "*")
+                {
+                    argument.next();
+                    while argument.peek().is_some_and(|token| token.kind.is_trivia()) {
+                        argument.next();
+                    }
                 }
-                self.push_literal(token, part, &mut value)?;
+                if argument
+                    .next()
+                    .is_some_and(|part| part.kind == Kind::OpenBrace)
+                {
+                    let mut value = String::new();
+                    for part in argument.by_ref() {
+                        if part.kind == Kind::CloseBrace {
+                            return self.split_keys(token, &value, multiple);
+                        }
+                        self.push_literal(token, part, &mut value)?;
+                    }
+                }
+                Err(self.incomplete(token, format!("expected a braced argument for {command}")))
+            })();
+            match keys {
+                Ok(keys) => {
+                    groups.push(keys);
+                    title = argument;
+                }
+                Err(error) if labels => return Err(error),
+                Err(error) => {
+                    unresolved.get_or_insert(error);
+                }
             }
         }
-        Ok(groups)
+        unresolved.map_or(Ok(()), Err)
     }
 
     fn literal(&self, site: Token, range: Range<usize>) -> Result<String, TexDiagnostic> {

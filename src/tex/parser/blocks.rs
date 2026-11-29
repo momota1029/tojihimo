@@ -18,6 +18,7 @@ pub(super) struct Block {
     title: Option<String>,
     pub(super) frame: Option<Frame>,
     ref_groups: Vec<Vec<String>>,
+    unparsed_reference: bool,
     adjacent_theorem: Option<usize>,
     children: Vec<Child>,
 }
@@ -66,11 +67,13 @@ impl Parser {
             title: None,
             frame: (kind == UnitKind::Frame).then(Frame::default),
             ref_groups: Vec::new(),
+            unparsed_reference: false,
             adjacent_theorem: self.adjacent_theorem.take(),
             children: Vec::new(),
         };
         if matches!(kind, UnitKind::Theorem | UnitKind::Proof) {
             if let Err(error) = self.read_block_title(&mut block, nested) {
+                block.unparsed_reference = kind == UnitKind::Proof;
                 self.issue(error, start..self.input.tokens.len());
             }
         }
@@ -92,14 +95,12 @@ impl Parser {
                 );
             }
             if block.kind == UnitKind::Theorem || nested {
-                block.labels = self
-                    .title_key_groups(title.clone(), true)?
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                let mut labels = Vec::new();
+                self.title_key_groups(title.clone(), true, &mut labels)?;
+                block.labels = labels.into_iter().flatten().collect();
             }
             if block.kind == UnitKind::Proof {
-                block.ref_groups = self.title_key_groups(title, false)?;
+                self.title_key_groups(title, false, &mut block.ref_groups)?;
             }
         }
         Ok(())
@@ -250,12 +251,11 @@ impl Parser {
         nested_blocks: Vec<ScannedNestedBlock>,
     ) {
         let adjacent_theorem = if promoted {
-            self.adjacent_theorem
-                .take()
-                .filter(|&index| self.only_trivia(self.units[index].tokens.end, block.start))
+            self.adjacent_theorem.take()
         } else {
             block.adjacent_theorem
-        };
+        }
+        .filter(|&index| self.only_trivia(self.units[index].tokens.end, block.start));
         let mut annotations = BTreeMap::new();
         match block.kind {
             UnitKind::Theorem => {
@@ -268,6 +268,7 @@ impl Parser {
                 annotations.insert(
                     PROOF_HINTS.into(),
                     json!(ProofHintRecord {
+                        unparsed_reference: block.unparsed_reference,
                         lists: block
                             .ref_groups
                             .iter()

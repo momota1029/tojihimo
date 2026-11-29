@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     PermanentId, ProofNote, ProofNoteKind, ProofRelation, Snapshot, TheoremSectionEvidence, Unit,
@@ -12,10 +12,20 @@ impl Snapshot {
         let mut linked_theorems = HashSet::new();
         let mut unresolved_proofs = Vec::new();
         let mut recorded_proofs = BTreeMap::<usize, Vec<usize>>::new();
+        let mut conflicts = Vec::new();
+        let units_by_id: HashMap<_, _> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(index, unit)| unit.id.as_ref().map(|id| (id, index)))
+            .collect();
         for (index, unit) in self.units.iter().enumerate() {
             match unit.kind {
                 UnitKind::Theorem => theorems.push(index),
                 UnitKind::Proof => {
+                    if let Some(note) = self.proof_conflict(index, &units_by_id) {
+                        conflicts.push(note);
+                    }
                     if let Some(theorem_id) = unit.proof_of.as_ref().and_then(resolved_theorem) {
                         linked_theorems.insert(theorem_id);
                     } else if !matches!(unit.proof_of, Some(ProofRelation::NestedReference { .. }))
@@ -63,20 +73,7 @@ impl Snapshot {
                 .copied()
                 .find(|&theorem| self.adjacent_units(theorem, index));
             let recorded = recorded_theorems(&self.units[index]);
-            let theorem_sections = nearby
-                .iter()
-                .chain(recorded)
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|unit| {
-                    let path = &self.units.get(unit)?.section_path;
-                    (!path.is_empty()).then(|| TheoremSectionEvidence {
-                        unit,
-                        section_path: path.clone(),
-                    })
-                })
-                .collect();
+            let theorem_sections = self.theorem_sections(nearby.iter().chain(recorded).copied());
             ProofNote {
                 kind: ProofNoteKind::ProofWithoutResolvedTheorem,
                 unit: index,
@@ -88,9 +85,46 @@ impl Snapshot {
             }
         });
 
-        let mut notes: Vec<_> = theorem_notes.chain(proof_notes).collect();
+        let mut notes: Vec<_> = theorem_notes.chain(proof_notes).chain(conflicts).collect();
         notes.sort_unstable_by_key(|note| note.unit);
         notes
+    }
+
+    fn proof_conflict(
+        &self,
+        index: usize,
+        units_by_id: &HashMap<&PermanentId, usize>,
+    ) -> Option<ProofNote> {
+        let proof = &self.units[index];
+        let (label, target_id, nested) = match proof.proof_of.as_ref()? {
+            ProofRelation::Reference { label, theorem_id } => (label, theorem_id, false),
+            ProofRelation::NestedReference { label, unit_id, .. } => (label, unit_id, true),
+            _ => return None,
+        };
+        let target = *units_by_id.get(target_id)?;
+        let hints = proof.proof_hints()?;
+        let adjacent = hints.adjacent_theorem?;
+        if (target == adjacent && !nested)
+            || !self.adjacent_units(adjacent, index)
+            || self.units[adjacent].kind != UnitKind::Theorem
+            || proof.is_damaged()
+            || self.units[adjacent].is_damaged()
+        {
+            return None;
+        }
+        let mut ref_keys = self.proof_ref_keys([index]);
+        if ref_keys.is_empty() {
+            ref_keys.push(label.clone());
+        }
+        Some(ProofNote {
+            kind: ProofNoteKind::Conflict,
+            unit: index,
+            ref_keys,
+            adjacent: Some(adjacent),
+            nearby_candidates: vec![adjacent],
+            recorded_candidates: vec![target],
+            theorem_sections: self.theorem_sections([adjacent, target]),
+        })
     }
 
     fn proof_ref_keys(&self, proofs: impl IntoIterator<Item = usize>) -> Vec<String> {
@@ -111,8 +145,26 @@ impl Snapshot {
             .collect()
     }
 
+    fn theorem_sections(
+        &self,
+        candidates: impl IntoIterator<Item = usize>,
+    ) -> Vec<TheoremSectionEvidence> {
+        candidates
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|unit| {
+                let path = &self.units.get(unit)?.section_path;
+                (!path.is_empty()).then(|| TheoremSectionEvidence {
+                    unit,
+                    section_path: path.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn adjacent_units(&self, earlier: usize, later: usize) -> bool {
-        earlier + 1 == later
+        later.checked_sub(1) == Some(earlier)
             && self.units[later]
                 .proof_hints()
                 .is_none_or(|hints| hints.adjacent_theorem == Some(earlier))

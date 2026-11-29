@@ -180,7 +180,10 @@ fn adjacent_proof_has_its_own_unit_and_comment_trivia_is_allowed() {
     let theorem = r"\begin{lemma}\label{lem:one}Claim.\end{lemma}";
     let proof = r"\begin{proof}Argument.\end{proof}";
     let root = format!("{theorem} % TeX \\\\begin{{proof}} in a comment\r\n \t\r\n{proof}");
-    let snapshot = Manuscript::new(&[("main.tex", &root)]).scan();
+    let source = Manuscript::new(&[("main.tex", &root)]);
+    let scan = source.result();
+    assert!(scan.clean, "{:?}", scan.diagnostics);
+    let snapshot = &scan.snapshot;
     assert_eq!(
         snapshot
             .units
@@ -189,8 +192,8 @@ fn adjacent_proof_has_its_own_unit_and_comment_trivia_is_allowed() {
             .collect::<Vec<_>>(),
         [UnitKind::Theorem, UnitKind::Proof]
     );
-    assert_eq!(fragments(&snapshot, 0), [("main.tex", theorem)]);
-    assert_eq!(fragments(&snapshot, 1), [("main.tex", proof)]);
+    assert_eq!(fragments(snapshot, 0), [("main.tex", theorem)]);
+    assert_eq!(fragments(snapshot, 1), [("main.tex", proof)]);
     assert_eq!(
         snapshot.units[0].theorem_labels().collect::<Vec<_>>(),
         ["lem:one"]
@@ -209,9 +212,129 @@ fn adjacent_proof_has_its_own_unit_and_comment_trivia_is_allowed() {
         snapshot.units[1].proof_of,
         Some(ProofRelation::Unresolved {
             ref_keys: vec![],
-            candidate_theorems: vec![],
+            candidate_theorems: vec![0],
         })
     );
+    let map = initialize_tex(scan).unwrap();
+    let theorem_id = map.snapshot.units[0].id.clone().unwrap();
+    assert_eq!(
+        map.snapshot.units[1].proof_of,
+        Some(ProofRelation::AdjacentImmediatelyAfter { theorem_id })
+    );
+    assert!(map.latest_procedure().unwrap().proof_notes.is_empty());
+
+    let json = serde_json::to_string(&map).unwrap();
+    assert!(json.contains(r#""basis":"adjacent""#));
+    for json in [
+        json.clone(),
+        json.replace(
+            r#""basis":"adjacent""#,
+            r#""basis":"adjacent_immediately_after""#,
+        ),
+    ] {
+        let restored: SourceMap = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, map);
+        restored.validate().unwrap();
+    }
+}
+
+#[test]
+fn adjacency_crosses_input_boundaries_and_stops_at_the_first_proof() {
+    let source = Manuscript::new(&[
+        (
+            "main.tex",
+            r"\input{claim}\input{proof}\begin{proof}Second argument.\end{proof}",
+        ),
+        ("claim.tex", r"\begin{theorem}Claim.\end{theorem}"),
+        ("proof.tex", r"\begin{proof}Argument.\end{proof}"),
+    ]);
+    let first = initialize_tex(source.result()).unwrap();
+    let map = reconcile_tex(&first, scan_tex(source.root(), "again")).unwrap();
+    assert_eq!(
+        map.snapshot.units[1].proof_of,
+        Some(ProofRelation::AdjacentImmediatelyAfter {
+            theorem_id: map.snapshot.units[0].id.clone().unwrap(),
+        })
+    );
+    let notes = &map.latest_procedure().unwrap().proof_notes;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].unit, 2);
+    assert_eq!(
+        notes[0].kind,
+        tojihimo::ProofNoteKind::ProofWithoutResolvedTheorem
+    );
+    assert_eq!(notes[0].adjacent, None);
+    assert_eq!(notes[0].nearby_candidates, [0]);
+}
+
+#[test]
+fn adjacency_requires_a_gap_of_whitespace_and_comments_only() {
+    for gap in [r"\label{loose}", r"\iffalse opaque\fi", r"\include{empty}"] {
+        let root = format!(
+            r"\begin{{theorem}}Claim.\end{{theorem}}{gap}\begin{{proof}}Argument.\end{{proof}}"
+        );
+        let scan = Manuscript::new(&[("main.tex", &root), ("empty.tex", "")]).result();
+        assert!(scan.clean, "{:?}", scan.diagnostics);
+        let map = initialize_tex(scan).unwrap();
+        assert_eq!(map.snapshot.units.len(), 2);
+        assert!(
+            matches!(
+                map.snapshot.units[1].proof_of,
+                Some(ProofRelation::Unresolved { .. })
+            ),
+            "{gap}"
+        );
+        assert_eq!(
+            map.latest_procedure().unwrap().proof_notes[1].adjacent,
+            None,
+            "{gap}"
+        );
+    }
+}
+
+#[test]
+fn damaged_theorem_or_proof_cannot_link_by_adjacency() {
+    for (statement, argument, damaged) in
+        [("Claim. }", "Argument.", 0), ("Claim.", "Argument. }", 1)]
+    {
+        let root = format!(
+            r"\begin{{theorem}}{statement}\end{{theorem}}\begin{{proof}}{argument}\end{{proof}}"
+        );
+        let scan = Manuscript::new(&[("main.tex", &root)]).result();
+        assert!(!scan.clean);
+        let map = initialize_tex(scan).unwrap();
+        assert!(map.snapshot.units[damaged].is_damaged());
+        assert_eq!(
+            map.snapshot.units[1].proof_of,
+            Some(ProofRelation::Unresolved {
+                ref_keys: vec![],
+                candidate_theorems: vec![0],
+            })
+        );
+    }
+}
+
+#[test]
+fn missing_or_nonliteral_title_reference_prevents_adjacency_link() {
+    for (title, ref_keys) in [
+        (r"\ref{missing}", vec!["missing".into()]),
+        (r"\ref{\key}", vec![]),
+        (r"\ref{known} and \ref{\key}", vec!["known".into()]),
+        (r"\ref{\key} and \ref{known}", vec!["known".into()]),
+    ] {
+        let root = format!(
+            r"\begin{{theorem}}\label{{known}}Claim.\end{{theorem}}\begin{{proof}}[{title}]Argument.\end{{proof}}"
+        );
+        let map = initialize_tex(Manuscript::new(&[("main.tex", &root)]).result()).unwrap();
+        assert_eq!(
+            map.snapshot.units[1].proof_of,
+            Some(ProofRelation::Unresolved {
+                ref_keys,
+                candidate_theorems: vec![0],
+            }),
+            "{title}"
+        );
+    }
 }
 
 #[test]
@@ -326,9 +449,10 @@ fn proof_in_another_input_file_and_theorem_spanning_files() {
 #[test]
 fn proof_without_a_hint_stays_unlinked() {
     let root = r"\begin{theorem}Claim.\end{theorem}
-\section{Another section}
+An intervening paragraph.
 \begin{proof}There is no title.\end{proof}";
-    let snapshot = Manuscript::new(&[("main.tex", root)]).scan();
+    let map = initialize_tex(Manuscript::new(&[("main.tex", root)]).result()).unwrap();
+    let snapshot = &map.snapshot;
     assert_eq!(snapshot.units.len(), 3);
     assert_eq!(snapshot.units[2].kind, UnitKind::Proof);
     assert_eq!(
@@ -370,6 +494,47 @@ fn unique_reference_takes_precedence_over_adjacency() {
             theorem_id: map.snapshot.units[0].id.clone().unwrap(),
         })
     );
+    let notes = &map.latest_procedure().unwrap().proof_notes;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        notes[0].kind,
+        tojihimo::ProofNoteKind::TheoremWithoutLinkedProof
+    );
+    assert_eq!(notes[0].unit, 1);
+    let conflict = &notes[1];
+    assert_eq!(conflict.kind, tojihimo::ProofNoteKind::Conflict);
+    assert_eq!(conflict.unit, 2);
+    assert_eq!(conflict.ref_keys, ["thm:first"]);
+    assert_eq!(conflict.adjacent, Some(1));
+    assert_eq!(conflict.recorded_candidates, [0]);
+    let json = serde_json::to_value(&map).unwrap();
+    assert_eq!(
+        json["history"][0]["procedure"]["proof_notes"][1]["kind"],
+        "conflict"
+    );
+    assert_eq!(serde_json::from_value::<SourceMap>(json).unwrap(), map);
+}
+
+#[test]
+fn reference_to_nested_theorem_conflicts_with_its_adjacent_container() {
+    let root = concat!(
+        "\\begin{theorem}Outer claim.\\begin{lemma}\\label{inner}Inner claim.\\end{lemma}\\end{theorem}\n",
+        "\\begin{proof}[For \\ref{inner}]Argument.\\end{proof}\n",
+    );
+    let map = initialize_tex(Manuscript::new(&[("main.tex", root)]).result()).unwrap();
+    assert_eq!(
+        map.snapshot.units[1].proof_of,
+        Some(ProofRelation::NestedReference {
+            label: "inner".into(),
+            unit_id: map.snapshot.units[0].id.clone().unwrap(),
+            block_path: vec![0],
+        })
+    );
+    let notes = &map.latest_procedure().unwrap().proof_notes;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].kind, tojihimo::ProofNoteKind::Conflict);
+    assert_eq!(notes[1].adjacent, Some(0));
+    assert_eq!(notes[1].recorded_candidates, [0]);
 }
 
 #[test]
@@ -390,14 +555,14 @@ fn conflicting_explicit_references_preserve_forward_and_backward_candidates() {
         map.snapshot.units[2].proof_of,
         Some(ProofRelation::Unresolved {
             ref_keys: vec!["thm:last".into(), "thm:first".into()],
-            candidate_theorems: vec![0, 3],
+            candidate_theorems: vec![0, 1, 3],
         })
     );
     let notes = &map.history.last().unwrap().procedure.proof_notes;
     assert_eq!(notes[2].unit, 2);
     assert_eq!(notes[2].adjacent, Some(1));
     assert_eq!(notes[2].nearby_candidates, [1, 3]);
-    assert_eq!(notes[2].recorded_candidates, [0, 3]);
+    assert_eq!(notes[2].recorded_candidates, [0, 1, 3]);
 }
 
 #[test]

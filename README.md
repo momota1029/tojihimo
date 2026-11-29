@@ -345,10 +345,12 @@ returns all recorded declarations, including duplicates.
 `\autoref`, `\nameref`, `\labelcref`, `\cpageref`, and `\Cpageref` in a
 proof's optional title. These commands accept a trailing star in the
 scanner, and the cleveref commands accept comma-separated keys.
-The hints also record the index of the preceding theorem when only
-whitespace or comments intervene in the
-expanded source. An `\include` boundary breaks adjacency. The scanner preserves
-these records in the `tojihimo.tex.proof_hints` annotation.
+The hints also record the index of the immediately preceding theorem when
+only whitespace and comments intervene in expanded document order. The gap
+can cross a literal `\input` boundary. A paragraph, another proof, an
+`\include` boundary, a standalone `\label`, or an opaque command interrupts
+adjacency. The scanner preserves these records in the
+`tojihimo.tex.proof_hints` annotation.
 
 `ScanResult::proof_relations` matches proof-title keys against theorem
 labels throughout the expanded document, including nested theorem-like
@@ -361,11 +363,14 @@ recorded as the basis. Keys absent from the theorem index remain in the
 proof hints. A repeated input contributes each label declaration again,
 even when declarations share a physical source range or belong to one block.
 Duplicated labels and references to different blocks leave the link unresolved
-with the distinct containing unit indices.
+with the distinct containing unit indices. When a title has no explicit
+references and both units are undamaged, the scanner selects the immediately
+preceding theorem. A title whose references cannot be resolved leaves both the
+reference candidates and any adjacent theorem as evidence.
 
 The raw scan has no permanent IDs. Its `proof_of` and proof notes expose
-reference candidates by unit index. Adjacency and the nearest candidates
-in document order are available in the notes for unresolved links.
+candidates by unit index. Proof notes also list the nearest candidates in
+document order.
 
 ## Source map
 
@@ -486,8 +491,9 @@ and a block path when a label is inside a nested environment.
 A top-level proof has its own ID, spans, and hash. The optional `proof_of`
 object records the basis for a theorem relation.
 
-- `adjacent_immediately_after` names the preceding tracked theorem by
-  `theorem_id`. Its last span must precede the proof's first span.
+- `adjacent` names an undamaged theorem by `theorem_id` when it immediately
+  precedes an undamaged proof in expanded order. Each theorem can receive one
+  adjacency link. The first qualifying proof in document order takes it.
 - `reference` records the `label` key and `theorem_id` when a reference in
   the proof's optional argument resolves unambiguously to the theorem's
   TeX label. The theorem can be elsewhere in the document or in another
@@ -551,10 +557,13 @@ a `rationale`, `review_status`, and `resolution`.
 
 Use `Snapshot::proof_notes` on the target snapshot to populate a
 procedure's optional `proof_notes` array. It reports each theorem-like
-unit without a linked proof and each proof unit without a resolved target.
-Inner blocks contribute their relationships through the unit's
-`nested_blocks` metadata. These observations are informational and never
-affect validation.
+unit without a linked proof, each proof unit without a resolved target, and each
+`conflict` where the winning explicit reference points away from an undamaged
+adjacent theorem. In a conflict, `unit` names the proof, `adjacent` names its
+neighbor, and `recorded_candidates` contains the reference target's unit index.
+For a nested target, the proof's `nested_reference` relation identifies the
+block within that unit. Inner adjacency remains in `nested_blocks` metadata.
+The notes are informational.
 
 Notes are listed in document order. All unit references in a note are
 indices in the target snapshot. Each note includes available reference
@@ -602,10 +611,11 @@ and unresolved or damaged target units get none.
 
 Pass the result of `scan_tex` to `reconciliation::initialize_tex` or
 `reconciliation::reconcile_tex`. These functions preserve traversal order,
-repeated input occurrences, and scanner annotations. They convert unique
-references to permanent theorem IDs. A damaged proof or theorem, or a
-theorem whose identity is still pending, leaves the reference unresolved
-with its recorded evidence. Adjacency is a review hint for TeX scans.
+repeated input occurrences, and scanner annotations. A unique title reference
+takes precedence over adjacency. Without a title reference, they resolve
+adjacency when both units are undamaged and the theorem has an assigned ID.
+When explicit reference evidence is ambiguous or unresolved, the relation
+stays unresolved and includes any adjacent theorem among its candidates.
 
 Units are compared only with units of the same kind. An assigned unit whose
 exact text occurs only once per kind on each side keeps its ID when the scan
@@ -643,13 +653,12 @@ records. Moves are recorded for source-path changes and relative order
 inversions among confirmed one-to-one units. Byte offsets can also shift as
 a consequence of nearby edits.
 
-A reviewed `decided` link follows a confirmed one-to-one continuation of
-both the theorem and proof, including author and rationale. Conflicting
-explicit reference evidence leaves the link unresolved with both
-candidates. If the decided theorem has no direct continuation and the new
-scan resolves a reference, the reference is recorded. A previous decision remains visible in its original
-snapshot if a split, merge, or deletion prevents direct continuation.
-Proof notes report unlinked theorems and unresolved proofs separately.
+A reviewed `decided` link takes precedence over automatic links when both
+the theorem and proof have confirmed one-to-one continuations. It retains its
+author and rationale. If the decided theorem has no direct continuation, a
+resolved title reference can supply the link. Otherwise the relation stays
+unresolved with the available candidates. The original decision remains
+visible in history.
 
 ### Damaged scans
 
@@ -695,8 +704,11 @@ kinds, and section paths and appendix markers are part of version 2. Earlier
 version 2 artifacts still deserialize, with empty section paths and no heading
 units. Updating them from TeX adds heading identities. An older
 `unresolved` record with no `stale` field is historical evidence and carries no explicit reservation.
-Readers that predate the extended fields or resolution states can reject
-new artifacts that use them. Earlier damage readers may also require an
-explicit empty `stale_ids` array. The
+The resolved proof basis `adjacent` and proof note kind `conflict` are
+additions within version 2. This reader also accepts the earlier
+`adjacent_immediately_after` spelling. Readers that predate these additions
+can reject artifacts that use them. Readers that predate the extended fields
+or resolution states can also reject new artifacts that use them. Earlier
+damage readers may require an explicit empty `stale_ids` array. The
 [damaged procedure fixture](fixtures/damaged-change-procedure.json) shows
 a pending exact-text candidate.

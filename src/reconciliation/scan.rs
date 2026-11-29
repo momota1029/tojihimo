@@ -67,9 +67,19 @@ impl ScannedProofRelation {
     }
 
     pub(super) fn proof_evidence(&self, proof: &Unit) -> (Vec<String>, Vec<usize>) {
-        let (ref_keys, candidates) = self.evidence();
-        let ref_keys = proof.proof_hints().map_or(ref_keys, |hints| hints.ref_keys);
-        (ref_keys, candidates)
+        let (ref_keys, mut candidates) = self.evidence();
+        let Some(hints) = proof.proof_hints() else {
+            return (ref_keys, candidates);
+        };
+        if let Some(adjacent) = hints
+            .adjacent_theorem
+            .filter(|_| matches!(self, Self::Reference { .. } | Self::NestedReference { .. }))
+        {
+            if let Err(position) = candidates.binary_search(&adjacent) {
+                candidates.insert(position, adjacent);
+            }
+        }
+        (hints.ref_keys, candidates)
     }
 
     pub(crate) fn unresolved(&self, proof: &Unit) -> ProofRelation {

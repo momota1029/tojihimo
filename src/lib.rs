@@ -183,9 +183,8 @@ pub enum UnitKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "basis", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProofRelation {
-    AdjacentImmediatelyAfter {
-        theorem_id: PermanentId,
-    },
+    #[serde(rename = "adjacent", alias = "adjacent_immediately_after")]
+    AdjacentImmediatelyAfter { theorem_id: PermanentId },
     Reference {
         label: String,
         theorem_id: PermanentId,
@@ -395,6 +394,7 @@ pub struct Change {
 pub enum ProofNoteKind {
     TheoremWithoutLinkedProof,
     ProofWithoutResolvedTheorem,
+    Conflict,
 }
 
 /// An informational item about a unit in the procedure's target snapshot.
