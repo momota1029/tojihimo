@@ -20,6 +20,7 @@ use crate::validation::StaleOrigin;
 
 use self::matching::Correspondence;
 use self::proofs::reconcile_proofs;
+pub(crate) use scan::{prepare_tex, PreparedScan};
 pub use scan::{ScannedProofRelation, ScannedSnapshot, ScannedSource, ScannedUnit};
 
 /// Build a new source map and append the procedure to its history. The latest history
@@ -98,6 +99,7 @@ fn update(
             origins,
             provisional,
             exact_texts: None,
+            forced: &[],
         },
         scan,
         initial,
@@ -121,17 +123,25 @@ fn update(
 pub(crate) fn reconcile_unit_records(
     base: &Snapshot,
     exact_texts: &[String],
-    scan: ScanResult,
+    scan: PreparedScan,
+    forced: &HashMap<PermanentId, usize>,
     allocate: impl FnMut() -> Result<PermanentId, String>,
 ) -> Result<(Snapshot, ChangeProcedure), String> {
+    let origins = damage::order_origins(base, 0..base.units.len(), std::iter::empty());
+    let forced: Vec<_> = origins
+        .iter()
+        .enumerate()
+        .filter_map(|(index, origin)| Some((index, *forced.get(origin.unit().id.as_ref()?)?)))
+        .collect();
     reconcile_prepared(
         Prior {
             base,
-            origins: damage::order_origins(base, 0..base.units.len(), std::iter::empty()),
+            origins,
             provisional: HashSet::new(),
             exact_texts: Some(exact_texts),
+            forced: &forced,
         },
-        scan::prepare_tex(scan)?,
+        scan,
         false,
         allocate,
     )
@@ -142,6 +152,7 @@ struct Prior<'a> {
     origins: Vec<StaleOrigin<'a>>,
     provisional: HashSet<usize>,
     exact_texts: Option<&'a [String]>,
+    forced: &'a [(usize, usize)],
 }
 
 fn reconcile_prepared(
@@ -155,6 +166,7 @@ fn reconcile_prepared(
         origins,
         provisional,
         exact_texts,
+        forced,
     } = prior;
     let scan::PreparedScan {
         snapshot: mut target,
@@ -202,12 +214,15 @@ fn reconcile_prepared(
         &text,
         &target,
         &blocked,
-        exact_texts.is_some() && has_damage,
-        exact_texts.is_some()
-            && !has_damage
-            && base.units.len() == target.units.len()
-            && (0..base.units.len())
-                .all(|index| source_paths(base, index) == source_paths(&target, index)),
+        matching::MatchingOptions {
+            forced,
+            exact_only: exact_texts.is_some() && has_damage,
+            replay_in_order: exact_texts.is_some()
+                && !has_damage
+                && base.units.len() == target.units.len()
+                && (0..base.units.len())
+                    .all(|index| source_paths(base, index) == source_paths(&target, index)),
+        },
     );
 
     let reordered = relative_moves(&matches, &origins, base);

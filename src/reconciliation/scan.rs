@@ -126,7 +126,7 @@ impl ScannedProofRelation {
     }
 }
 
-pub(super) struct PreparedScan {
+pub(crate) struct PreparedScan {
     pub snapshot: Snapshot,
     pub evidence: Vec<Option<ScannedProofRelation>>,
     pub damaged: Vec<bool>,
@@ -134,7 +134,7 @@ pub(super) struct PreparedScan {
     pub tex_scan: Option<crate::tex::ScanDiagnostics>,
 }
 
-pub(super) fn prepare_tex(scan: ScanResult) -> Result<PreparedScan, String> {
+pub(crate) fn prepare_tex(scan: ScanResult) -> Result<PreparedScan, String> {
     let evidence = scan.proof_relations();
     let ScanResult {
         mut snapshot,

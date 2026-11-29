@@ -1,11 +1,15 @@
 //! Unit-centered confirmed maps and consumable patches.
 mod conversion;
 mod current;
+mod decision;
 mod operations;
 mod validation;
 
 pub use current::{current, CurrentSection, CurrentUnit, CurrentView, MissingUnit, UnitStatus};
-pub use operations::{apply, compose, diff, reconcile, refresh, show, Reconciled};
+pub use decision::decide;
+pub use operations::{
+    apply, apply_all, compose, diff, reconcile, recover, refresh, show, Reconciled,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -77,7 +81,7 @@ impl UnitRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fragment {
     pub source_path: String,
@@ -140,6 +144,32 @@ pub struct Patch {
     /// Damaged observations without an old ID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unkeyed: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<InFlight>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "validation::unique_map"
+    )]
+    pub decisions: BTreeMap<PermanentId, DecisionRecord>,
+    /// Full scan indices when the patch contains observations that can be placed by decide.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "validation::unique_map"
+    )]
+    pub target_positions: BTreeMap<PermanentId, usize>,
+}
+
+/// The last apply transaction, published with the rebased patch before the map.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InFlight {
+    pub base_before: ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<PatchEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<PatchEntry>,
 }
 
 impl Patch {
@@ -160,6 +190,9 @@ impl Patch {
             entries: BTreeMap::new(),
             retained_order: Vec::new(),
             unkeyed: Vec::new(),
+            in_flight: None,
+            decisions: BTreeMap::new(),
+            target_positions: BTreeMap::new(),
         })
     }
 }
@@ -170,6 +203,7 @@ pub enum EntryKind {
     Add,
     Delete,
     Change,
+    Replace,
     Split,
     Merge,
     Blocked,
@@ -231,13 +265,62 @@ pub struct Block {
     pub retained: Vec<UnitRecord>,
     pub observed: Vec<ObservedUnit>,
     pub candidates: Vec<PatchCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_details: Vec<ObservationDetails>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservedUnit {
     pub kind: UnitKind,
     pub fragments: Vec<Fragment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationDetails {
+    pub position: usize,
+    pub occurrence: usize,
+    pub occurrences: usize,
+    pub heading: Option<Heading>,
+    pub frame: Option<Frame>,
+    pub nested_blocks: Vec<NestedBlockRecord>,
+    pub proof_of: Option<ProofLink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionAuthor {
+    Human,
+    Llm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Zero-based candidate index in the block retaining the old ID.
+    As(usize),
+    New,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRecord {
+    pub output_id: PermanentId,
+    pub observed: ObservedUnit,
+    pub occurrence: usize,
+    pub occurrences: usize,
+    pub decided_by: DecisionAuthor,
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ApplyReport {
+    pub applied: BTreeMap<PermanentId, EntryKind>,
+    pub blocked: Vec<PermanentId>,
+    pub unkeyed_blocked: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,4 +343,6 @@ pub struct EntryDiff {
     pub after_anchors: Vec<Option<PermanentId>>,
     pub merged_into: BTreeMap<PermanentId, PermanentId>,
     pub blocks: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionRecord>,
 }

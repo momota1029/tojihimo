@@ -18,9 +18,12 @@ const USAGE: &str = "Usage:
   tojihimo lookup MAP SOURCE START END [file|document]
   tojihimo outline MAP [--units]
   tojihimo map import V2 OUT
+  tojihimo map new MAP
   tojihimo patch refresh ROOT MAP PATCH
   tojihimo patch show MAP PATCH ID
+  tojihimo patch decide MAP PATCH ID (--as CANDIDATE_ID | --new) [--by human|llm] [--note TEXT]
   tojihimo patch apply MAP PATCH ID
+  tojihimo patch apply MAP PATCH --all [--kind KIND]... [--except-blocked]
   tojihimo patch current ROOT MAP PATCH [--out FILE]
 
 OUTPUT is one JSON file containing the source map and change procedure.
@@ -94,6 +97,9 @@ fn run(args: &[OsString]) -> CliResult<()> {
         (Some("outline"), [flag, map]) if flag == "--units" => outline(Path::new(map), true),
         (Some("map"), [subcommand, input, output]) if subcommand == "import" => {
             v3_cli::import(Path::new(input), Path::new(output))
+        }
+        (Some("map"), [subcommand, output]) if subcommand == "new" => {
+            v3_cli::new_map(Path::new(output))
         }
         (Some("patch"), args) => v3_cli::patch(args),
         _ => Err(USAGE.into()),

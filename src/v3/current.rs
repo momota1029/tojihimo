@@ -19,6 +19,8 @@ pub struct CurrentView {
     /// The patch corresponding to this scan. It is usable with the library's `show`.
     pub patch: Patch,
     pub matches_saved_patch: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -76,6 +78,7 @@ pub fn current(
     root: impl AsRef<Path>,
 ) -> Result<CurrentView, String> {
     let (reconciled, patch) = refresh(map, saved, root)?;
+    let diagnostics = reconciled.diagnostics().to_vec();
     let snapshot = reconciled.snapshot;
     let old: HashMap<_, _> = map.units.iter().map(|unit| (&unit.id, unit)).collect();
     let pending: HashSet<_> = saved
@@ -205,13 +208,16 @@ pub fn current(
             blocks: entry.blocks.clone(),
         });
     }
+    let mut saved_work = saved.clone();
+    saved_work.in_flight = None;
     Ok(CurrentView {
         snapshot,
         procedure: reconciled.procedure,
         units,
         missing,
-        matches_saved_patch: patch == *saved,
+        matches_saved_patch: patch == saved_work,
         patch,
+        diagnostics,
     })
 }
 

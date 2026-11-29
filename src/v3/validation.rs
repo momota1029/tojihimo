@@ -257,6 +257,21 @@ impl Patch {
         if order.len() != self.target_order.len() {
             return Err("duplicate ID in target_order".into());
         }
+        if !self.target_positions.is_empty()
+            && (self.target_positions.len() != order.len()
+                || self
+                    .target_order
+                    .iter()
+                    .any(|id| !self.target_positions.contains_key(id))
+                || self
+                    .target_order
+                    .windows(2)
+                    .any(|pair| self.target_positions[&pair[0]] >= self.target_positions[&pair[1]]))
+        {
+            return Err("target_positions must follow target_order".into());
+        }
+        let mut observation_positions: HashSet<_> =
+            self.target_positions.values().copied().collect();
         let mut owned = HashSet::new();
         let mut touched = HashSet::new();
         let mut replacements = HashSet::new();
@@ -296,6 +311,15 @@ impl Patch {
             }
             for block in &entry.blocks {
                 block.validate()?;
+                if (!block.observed_details.is_empty()
+                    && self.target_positions.len() != order.len())
+                    || block
+                        .observed_details
+                        .iter()
+                        .any(|details| !observation_positions.insert(details.position))
+                {
+                    return Err("invalid or duplicate observed position".into());
+                }
                 for unit in &block.retained {
                     if !retained.insert(&unit.id) || after.contains(&unit.id) {
                         return Err(
@@ -368,6 +392,35 @@ impl Patch {
         {
             return Err("invalid retained_order".into());
         }
+        for (id, decision) in &self.decisions {
+            let replacement = id != &decision.output_id;
+            let matches_observation = |unit: &UnitRecord| {
+                unit.kind == decision.observed.kind && unit.fragments == decision.observed.fragments
+            };
+            let valid = if decision.applied {
+                (!replacement || map.retired.contains(id))
+                    && old
+                        .get(&decision.output_id)
+                        .is_some_and(|unit| matches_observation(unit))
+            } else {
+                let kind = if replacement {
+                    EntryKind::Replace
+                } else {
+                    EntryKind::Change
+                };
+                self.entries
+                    .get(id.min(&decision.output_id))
+                    .is_some_and(|entry| {
+                        entry.kind == kind
+                            && &entry.before[0].id == id
+                            && entry.after[0].id == decision.output_id
+                            && matches_observation(&entry.after[0])
+                    })
+            };
+            if !valid || decision.occurrence >= decision.occurrences {
+                return Err(format!("invalid saved decision for {}", id.as_str()));
+            }
+        }
         for block in &self.unkeyed {
             if !block.retained.is_empty() {
                 return Err("an unkeyed observation cannot retain an ID".into());
@@ -389,6 +442,13 @@ impl PatchEntry {
             Add => before.is_empty() && !after.is_empty(),
             Delete => !before.is_empty() && after.is_empty(),
             Change => before.len() == 1 && before == after && self.merged_into.is_empty(),
+            Replace => {
+                before.len() == 1
+                    && after.len() == 1
+                    && before.is_disjoint(after)
+                    && self.merged_into.is_empty()
+                    && self.after[0].split_parent.is_none()
+            }
             Split => {
                 !before.is_empty()
                     && !after.is_empty()
@@ -418,6 +478,14 @@ impl Block {
         }
         for unit in &self.observed {
             validate_fragments(&unit.fragments)?;
+        }
+        if (!self.observed_details.is_empty() && self.observed_details.len() != self.observed.len())
+            || self
+                .observed_details
+                .iter()
+                .any(|details| details.occurrence >= details.occurrences)
+        {
+            return Err("invalid blocked observation details".into());
         }
         if ids.len() != self.retained.len()
             || self.candidates.iter().any(|candidate| {

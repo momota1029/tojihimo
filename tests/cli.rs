@@ -994,7 +994,7 @@ fn v3_commands_import_refresh_show_apply_and_read_current_without_writing() {
         fs::read(workspace.path("main.patch")).unwrap()
     );
     assert_eq!(root_before, fs::read(&root).unwrap());
-    assert!(!workspace.path("main.map.lock").exists());
+    assert!(workspace.path("main.map.lock").is_file());
 
     assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", id]));
     let map: ConfirmedMap =
@@ -1004,15 +1004,19 @@ fn v3_commands_import_refresh_show_apply_and_read_current_without_writing() {
     remainder.validate(&map).unwrap();
     assert!(remainder.entries.is_empty());
     assert_eq!(map.units[1].id.as_str(), id);
-    assert!(!workspace.path("main.map.lock").exists());
+    let expected_map = fs::read(workspace.path("main.map")).unwrap();
+    let expected_patch = fs::read(workspace.path("main.patch")).unwrap();
 
-    // Simulate interruption after the new patch was published and before the map rename.
+    // Retry the same apply after interruption and after successful recovery.
     fs::write(workspace.path("main.map"), &map_before).unwrap();
-    let result = workspace.run(&["patch", "apply", "main.map", "main.patch", id]);
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("base hash"));
-    assert_eq!(map_before, fs::read(workspace.path("main.map")).unwrap());
-    assert!(!workspace.path("main.map.lock").exists());
+    for _ in 0..2 {
+        assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", id]));
+        assert_eq!(expected_map, fs::read(workspace.path("main.map")).unwrap());
+        assert_eq!(
+            expected_patch,
+            fs::read(workspace.path("main.patch")).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -1023,7 +1027,12 @@ fn v3_refresh_and_apply_refuse_a_held_lock_while_current_can_read() {
     assert_success(workspace.run(&["map", "import", "v2.json", "main.map"]));
     assert_success(workspace.run(&["patch", "refresh", "main.tex", "main.map", "main.patch"]));
     let before = fs::read(workspace.path("main.patch")).unwrap();
-    fs::write(workspace.path("main.map.lock"), "held by another process").unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(workspace.path("main.map.lock"))
+        .unwrap();
+    held.lock().unwrap();
     for args in [
         ["patch", "refresh", "main.tex", "main.map", "main.patch"],
         ["patch", "apply", "main.map", "main.patch", "p-000000000001"],
@@ -1034,8 +1043,231 @@ fn v3_refresh_and_apply_refuse_a_held_lock_while_current_can_read() {
     }
     assert_success(workspace.run(&["patch", "current", "main.tex", "main.map", "main.patch"]));
     assert_eq!(before, fs::read(workspace.path("main.patch")).unwrap());
+    drop(held);
+    assert_success(workspace.run(&["patch", "refresh", "main.tex", "main.map", "main.patch"]));
+}
+
+#[test]
+fn v3_map_new_and_filtered_bulk_apply_leave_blocked_and_unselected_entries() {
+    use tojihimo::v3::{ConfirmedMap, Patch};
+
+    let workspace = Workspace::new();
+    let map = ".tojihimo/main.map";
+    let patch = ".tojihimo/main.patch";
+    let refresh = ["patch", "refresh", "main.tex", map, patch];
+    let before = "A stable original paragraph.\n\nA duplicate paragraph.";
+    fs::write(workspace.path("main.tex"), before).unwrap();
+    assert_success(workspace.run(&["map", "new", map]));
     assert_eq!(
-        fs::read_to_string(workspace.path("main.map.lock")).unwrap(),
-        "held by another process"
+        fs::read_to_string(workspace.path(".tojihimo/.gitignore")).unwrap(),
+        "*.lock\n"
     );
+    let empty = fs::read(workspace.path(map)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ConfirmedMap>(&empty).unwrap(),
+        ConfirmedMap::default()
+    );
+    assert!(!workspace.run(&["map", "new", map]).status.success());
+    assert_eq!(fs::read(workspace.path(map)).unwrap(), empty);
+
+    assert_success(workspace.run(&refresh));
+    let first: Value = serde_json::from_slice(&assert_success(
+        workspace.run(&["patch", "apply", map, patch, "--all"]),
+    ))
+    .unwrap();
+    assert_eq!(first["applied"].as_object().unwrap().len(), 2);
+
+    fs::write(workspace.path("main.tex"),
+        "A stable original paragraph.\n\nA duplicate paragraph.\n\nA duplicate paragraph.\n\nZZZZZZZZZZZZZZZZZZZZZZZZZZ.",
+    ).unwrap();
+    assert_success(workspace.run(&refresh));
+    let report: Value = serde_json::from_slice(&assert_success(
+        workspace.run(&["patch", "apply", map, patch, "--all", "--kind", "delete"]),
+    ))
+    .unwrap();
+    assert!(report["applied"].as_object().unwrap().is_empty());
+    assert_eq!(report["blocked"].as_array().unwrap().len(), 1);
+
+    let report: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "apply",
+        map,
+        patch,
+        "--all",
+        "--kind",
+        "add",
+        "--kind",
+        "change",
+        "--except-blocked",
+    ])))
+    .unwrap();
+    assert_eq!(
+        report["applied"]
+            .as_object()
+            .unwrap()
+            .values()
+            .collect::<Vec<_>>(),
+        vec!["add"]
+    );
+    assert_eq!(report["blocked"].as_array().unwrap().len(), 1);
+    let confirmed: ConfirmedMap =
+        serde_json::from_slice(&fs::read(workspace.path(map)).unwrap()).unwrap();
+    let remaining: Patch =
+        serde_json::from_slice(&fs::read(workspace.path(patch)).unwrap()).unwrap();
+    remaining.validate(&confirmed).unwrap();
+    assert_eq!(remaining.entries.len(), 1);
+    assert_eq!(confirmed.units.len(), 3);
+}
+
+#[test]
+fn v3_decide_persists_candidate_choice_and_reports_expiry() {
+    use tojihimo::v3::{ConfirmedMap, EntryDiff, EntryKind, Patch};
+
+    let workspace = Workspace::new();
+    let root = workspace.path("main.tex");
+    let refresh = ["patch", "refresh", "main.tex", "main.map", "main.patch"];
+    fs::write(&root, "A stable paragraph.\n\nA duplicate paragraph.").unwrap();
+    assert_success(workspace.run(&["map", "new", "main.map"]));
+    assert_success(workspace.run(&refresh));
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", "--all"]));
+    let old: ConfirmedMap =
+        serde_json::from_slice(&fs::read(workspace.path("main.map")).unwrap()).unwrap();
+    let id = old.units[1].id.as_str();
+
+    fs::write(
+        &root,
+        "A stable paragraph.\n\nA duplicate paragraph.\n\nA duplicate paragraph.",
+    )
+    .unwrap();
+    assert_success(workspace.run(&refresh));
+    let get_diff = || -> EntryDiff {
+        serde_json::from_slice(&assert_success(workspace.run(&[
+            "patch",
+            "show",
+            "main.map",
+            "main.patch",
+            id,
+        ])))
+        .unwrap()
+    };
+    let original = get_diff();
+    assert_eq!(original.kind, EntryKind::Blocked);
+    let block = &original.blocks[0];
+    let choice = block
+        .candidates
+        .iter()
+        .position(|candidate| {
+            candidate.before == [old.units[1].id.clone()] && candidate.after == [1]
+        })
+        .unwrap()
+        .to_string();
+    assert_success(workspace.run(&[
+        "patch",
+        "decide",
+        "main.map",
+        "main.patch",
+        id,
+        "--as",
+        &choice,
+        "--by",
+        "llm",
+        "--note",
+        "The second occurrence continues the old unit.",
+    ]));
+    let resolved = get_diff();
+    assert_eq!(resolved.kind, EntryKind::Change);
+    assert_eq!(resolved.after[0].id.as_str(), id);
+    assert_eq!(
+        resolved.decision.as_ref().unwrap().decided_by,
+        tojihimo::v3::DecisionAuthor::Llm
+    );
+    let saved = fs::read(workspace.path("main.patch")).unwrap();
+
+    assert_success(workspace.run(&refresh));
+    let refreshed = get_diff();
+    assert_eq!(refreshed.decision, resolved.decision);
+    assert_eq!(refreshed.kind, EntryKind::Change);
+    // Apply directly after deciding, with the other occurrence still unkeyed.
+    fs::write(workspace.path("main.patch"), &saved).unwrap();
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", id]));
+    assert_success(workspace.run(&refresh));
+    let applied: Patch =
+        serde_json::from_slice(&fs::read(workspace.path("main.patch")).unwrap()).unwrap();
+    assert!(applied.decisions[&old.units[1].id].applied);
+    assert!(!applied.entries.contains_key(&old.units[1].id));
+    let current: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "current",
+        "main.tex",
+        "main.map",
+        "main.patch",
+    ])))
+    .unwrap();
+    assert_eq!(current["units"][2]["id"], id);
+
+    // Restore the pre-apply pair, then replace the observation before refreshing.
+    fs::write(
+        workspace.path("main.map"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    fs::write(workspace.path("main.patch"), saved).unwrap();
+    fs::write(&root, "A stable paragraph.\n\nZZZZZZZZZZZZZZZZZZZZZZZZZZ.").unwrap();
+    let result = workspace.run(&refresh);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("dropped correspondence decision"));
+    let patch: Patch =
+        serde_json::from_slice(&fs::read(workspace.path("main.patch")).unwrap()).unwrap();
+    assert!(patch.decisions.is_empty());
+}
+
+#[test]
+fn v3_decide_new_retires_old_id_without_a_successor() {
+    use tojihimo::v3::{ConfirmedMap, EntryDiff, EntryKind};
+
+    let workspace = Workspace::new();
+    let root = workspace.path("main.tex");
+    let refresh = ["patch", "refresh", "main.tex", "main.map", "main.patch"];
+    fs::write(&root, "A duplicate paragraph.\n\nA duplicate paragraph.").unwrap();
+    assert_success(workspace.run(&["map", "new", "main.map"]));
+    assert_success(workspace.run(&refresh));
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", "--all"]));
+    let old: ConfirmedMap =
+        serde_json::from_slice(&fs::read(workspace.path("main.map")).unwrap()).unwrap();
+    let id = &old.units[0].id;
+
+    fs::write(&root, "A duplicate paragraph.").unwrap();
+    assert_success(workspace.run(&refresh));
+    assert_success(workspace.run(&[
+        "patch",
+        "decide",
+        "main.map",
+        "main.patch",
+        id.as_str(),
+        "--new",
+    ]));
+    assert_success(workspace.run(&refresh));
+    let diff: EntryDiff = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "show",
+        "main.map",
+        "main.patch",
+        id.as_str(),
+    ])))
+    .unwrap();
+    assert_eq!(diff.kind, EntryKind::Replace);
+    assert_eq!(diff.before[0].id, *id);
+    let new_id = &diff.after[0].id;
+    assert!(!old.units.iter().any(|unit| &unit.id == new_id));
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", id.as_str()]));
+    let map: ConfirmedMap =
+        serde_json::from_slice(&fs::read(workspace.path("main.map")).unwrap()).unwrap();
+    assert!(map.retired.contains(id));
+    assert!(!map.merged_into.contains_key(id));
+    assert!(map.units.iter().any(|unit| &unit.id == new_id));
+    assert_success(workspace.run(&refresh));
+    let patch: tojihimo::v3::Patch =
+        serde_json::from_slice(&fs::read(workspace.path("main.patch")).unwrap()).unwrap();
+    assert!(patch.decisions[id].applied);
+    assert_eq!(patch.target_order, std::slice::from_ref(new_id));
 }

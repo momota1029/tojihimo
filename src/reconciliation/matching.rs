@@ -153,17 +153,28 @@ pub(super) fn unit_texts(
         .collect()
 }
 
+pub(super) struct MatchingOptions<'a> {
+    pub exact_only: bool,
+    pub replay_in_order: bool,
+    pub forced: &'a [(usize, usize)],
+}
+
 pub(super) fn correspondences(
     base: &[&Unit],
     old: &[&Text],
     target: &Snapshot,
     blocked: &[bool],
-    exact_only: bool,
-    replay_in_order: bool,
+    options: MatchingOptions<'_>,
 ) -> Vec<Correspondence> {
+    let MatchingOptions {
+        exact_only,
+        replay_in_order,
+        forced,
+    } = options;
     let target_texts = texts(target);
     let new: Vec<_> = target_texts.iter().collect();
     if replay_in_order
+        && forced.is_empty()
         && old
             .iter()
             .zip(&new)
@@ -183,7 +194,27 @@ pub(super) fn correspondences(
             .collect();
     }
     let mut assigned = vec![false; old.len() + new.len()];
-    let mut matches = exact_matches(base, &target.units, old, &new, blocked, &mut assigned);
+    let mut matches: Vec<_> = forced
+        .iter()
+        .map(|&(old_unit, new_unit)| {
+            assigned[old_unit] = true;
+            assigned[old.len() + new_unit] = true;
+            Correspondence::OneToOne {
+                old: old_unit,
+                new: new_unit,
+                rationale: "A saved correspondence decision identifies this observation.".into(),
+                section_hint: false,
+            }
+        })
+        .collect();
+    matches.extend(exact_matches(
+        base,
+        &target.units,
+        old,
+        &new,
+        blocked,
+        &mut assigned,
+    ));
     // A unit-side baseline has no prior physical coordinates to project damage onto.
     let conservative;
     let blocked = if exact_only {
@@ -365,9 +396,15 @@ fn exact_matches(
     fn groups<'a>(
         units: impl IntoIterator<Item = &'a Unit>,
         texts: &[&'a Text],
+        assigned: &[bool],
     ) -> HashMap<(crate::UnitKind, &'a str), Vec<usize>> {
         let mut groups = HashMap::<_, Vec<_>>::new();
-        for (index, (unit, text)) in units.into_iter().zip(texts).enumerate() {
+        for (index, (unit, text)) in units
+            .into_iter()
+            .zip(texts)
+            .enumerate()
+            .filter(|(index, _)| !assigned[*index])
+        {
             groups
                 .entry((unit.kind, text.exact.as_str()))
                 .or_default()
@@ -375,12 +412,12 @@ fn exact_matches(
         }
         groups
     }
-    let left = groups(base.iter().copied(), old);
-    let right = groups(target, new);
+    let left = groups(base.iter().copied(), old, &assigned[..old.len()]);
+    let right = groups(target, new, &assigned[old.len()..]);
     let mut matches = Vec::new();
     for (index, unit) in base.iter().enumerate() {
         let key = (unit.kind, old[index].exact.as_str());
-        if unit.id.is_some() && !blocked[index] && left[&key].len() == 1 {
+        if !assigned[index] && unit.id.is_some() && !blocked[index] && left[&key].len() == 1 {
             if let Some(&[new_index]) = right.get(&key).map(Vec::as_slice) {
                 if blocked[old.len() + new_index] {
                     continue;

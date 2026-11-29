@@ -153,6 +153,44 @@ impl StagedJson {
         self.stage.path.clear();
         Ok(())
     }
+
+    /// Replace the destination and sync the directory entry.
+    pub fn publish_synced(self) -> io::Result<()> {
+        let directory = self
+            .destination
+            .parent()
+            .expect("absolute destination")
+            .to_owned();
+        self.publish()?;
+        sync_directory(&directory)
+    }
+
+    /// Publish to a new path atomically, failing if the destination already exists.
+    pub fn publish_new(self) -> io::Result<()> {
+        fs::hard_link(&self.stage.path, &self.destination)?;
+        sync_directory(self.destination.parent().expect("absolute destination"))
+    }
+}
+
+/// Sync directory metadata on platforms where directories can be synced.
+pub fn sync_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    match File::open(directory)?.sync_all() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Ok(())
+    }
 }
 
 fn invalid_data(reason: String) -> io::Error {

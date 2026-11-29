@@ -122,25 +122,48 @@ is not synced, so durability across a power failure is not guaranteed.
 
 ## Confirmed maps and patches (v3)
 
-Keep the confirmed map (`.map`, called **A**) and outstanding patch
-(`.patch`) beside the manuscript and track both in Git. Import a v2
-published pair or standalone source map as a starting point:
+In the manuscript repository, put the confirmed map (**A**) and outstanding
+patch at `.tojihimo/<root-stem>.map` and `.tojihimo/<root-stem>.patch`.
+Track both in Git along with `.tojihimo/.gitignore` containing `*.lock`.
+Pass all paths explicitly.
 
 ```sh
-tojihimo map import v3.json main.map
-tojihimo patch refresh main.tex main.map main.patch
-tojihimo patch current main.tex main.map main.patch
+tojihimo map new .tojihimo/main.map
+tojihimo patch refresh main.tex .tojihimo/main.map .tojihimo/main.patch
+tojihimo patch apply .tojihimo/main.map .tojihimo/main.patch --all
 ```
 
-Use an `entry_key` from the card view as `ID` in
-`tojihimo patch show main.map main.patch ID` and
-`tojihimo patch apply main.map main.patch ID`. Show returns the exact old and
-new records as JSON. A split or merge is one entry and any participating
-unit ID finds the same entry. A blocked entry is readable through its old
-IDs and carries their last assigned text, current observations, and
-correspondence candidates. An observation without an old ID appears in
-`unkeyed`. Apply consumes one entry. Refresh creates a missing patch and
-replaces the patch on subsequent scans.
+`map new` creates an empty confirmed map and refuses an existing destination.
+It creates the `.tojihimo` directory and its ignore file as needed. To start
+from v2, create the directory with the ignore rule and run
+`tojihimo map import v2.json .tojihimo/main.map` before the first refresh.
+
+Use an `entry_key` from the card view as `ID` in `patch show MAP PATCH ID`
+or `patch apply MAP PATCH ID`. Show returns exact old and new records as JSON.
+A split, merge, or replacement is one entry and any participating unit ID
+finds it. Bulk apply accepts all applicable entries in one transaction.
+Repeat `--kind` to select any of `add`, `delete`, `change`, `replace`,
+`split`, and `merge`. Bulk apply always skips blocked entries
+(`--except-blocked` is implied) and reports the applied keys and kinds,
+remaining blocked keys, and count of unkeyed blocked observations.
+
+For an ambiguous old ID, `patch show` lists blocks with observations and
+correspondence candidates. Use
+`patch decide MAP PATCH ID --as CANDIDATE_ID` to keep the old ID on the selected
+observation. The candidate ID is the zero-based index in `candidates` of
+the block retaining `ID`. Use `--new` when that old ID has one identifiable
+observation to retire it without a successor and assign the observation
+a fresh ID. This produces a single `replace` entry. Both decisions accept
+`--by human|llm` (default `human`) and `--note TEXT`. Show and apply can then
+use the old ID. Decisions cover one-to-one correspondences for confirmed
+IDs from clean observations. Resolve scan damage first. The candidate
+format has no survivor or inheritor selection for manual splits and merges.
+
+Refresh creates a missing patch and replaces the outstanding work on
+subsequent scans. It honors decisions before and after apply while the
+exact observation with the same kind, source fragments, and occurrence is
+available. It reports expired decisions on stderr. An observation without an old ID
+appears in `unkeyed`.
 
 - The map stores ordered units, exact text fragments with their source
   names, content hashes, headings and frames, proof links, annotations,
@@ -185,19 +208,19 @@ replaces the patch on subsequent scans.
   `matches_saved_patch` is true, its entry key addresses the same diff in
   the saved patch. Refresh before using CLI show or apply on a changed
   draft entry. The view is transient unless `--out FILE` is requested.
-  That atomic export is a derived artifact. The command leaves A and the
-  patch files untouched.
-- Refresh and apply use an exclusive `MAP.lock` next to the confirmed
-  map. Files are staged and synced individually, then renamed. Apply stages
-  both files and renames the patch first. If interrupted between renames,
-  the patch's base hash exposes the mismatch and commands refuse the pair.
-  Restore a matching pair from Git or a backup before continuing. An
-  abrupt process exit can leave the lock and staging files behind. After
-  verifying no writer holds the lock, remove the stale lock. Directory
-  entries are not synced for power-loss durability.
+  That atomic export is a derived artifact. Reading can also finish an
+  interrupted apply.
+- Refresh, decide, and apply use the OS lock on `MAP.lock`, which the OS
+  releases when the process exits. Apply publishes the patch first with
+  the new base hash and a replay record, then publishes the map. Each
+  staged file is synced before publication and its parent directory is
+  synced where supported. If apply stops between publications, the next
+  command rolls the map forward after verifying both hashes. Repeating
+  apply on an ID from the recorded transaction is a no-op. An unrelated
+  base-hash mismatch remains an error.
 
 The library exposes these operations as `v3::{reconcile, diff, apply,
-compose, refresh, show, current}`. `v3::Reconciled::from_v2` adapts a
+apply_all, compose, decide, recover, refresh, show, current}`. `v3::Reconciled::from_v2` adapts a
 v2 reconciliation with its evidence. Use the view's in-memory patch with
 `v3::show` when inspecting unsaved scan results.
 

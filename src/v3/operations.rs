@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use crate::reconciliation::reconcile_unit_records;
+use crate::reconciliation::{prepare_tex, reconcile_unit_records, PreparedScan};
 use crate::tex::scan_tex;
 use crate::{ChangeProcedure, PermanentId, Resolution, Snapshot, SourceMap};
 
 use super::conversion::SnapshotRecords;
+use super::decision::observation_positions;
 use super::{
-    Before, Block, BlockReason, ConfirmedMap, EntryDiff, EntryKind, Patch, PatchCandidate,
-    PatchEntry, UnitRecord, FORMAT_VERSION,
+    ApplyReport, Before, Block, BlockReason, ConfirmedMap, DecisionRecord, EntryDiff, EntryKind,
+    InFlight, ObservationDetails, Patch, PatchCandidate, PatchEntry, UnitRecord, FORMAT_VERSION,
 };
 
 /// A fresh positional v2 snapshot with the evidence needed to derive a v3 patch.
@@ -19,6 +20,8 @@ pub struct Reconciled {
     pub(super) procedure: Option<ChangeProcedure>,
     prior: ConfirmedMap,
     pub(super) blocked: Vec<BlockedChange>,
+    decisions: BTreeMap<PermanentId, DecisionRecord>,
+    diagnostics: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +37,11 @@ impl Reconciled {
 
     pub fn procedure(&self) -> Option<&ChangeProcedure> {
         self.procedure.as_ref()
+    }
+
+    /// Decisions that could no longer be matched during refresh.
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 
     /// Read C from an existing v2 reconciliation, including its pending evidence.
@@ -64,6 +72,8 @@ impl Reconciled {
             procedure: map.latest_procedure().cloned(),
             prior,
             blocked,
+            decisions: BTreeMap::new(),
+            diagnostics: Vec::new(),
         })
     }
 }
@@ -73,8 +83,9 @@ pub fn reconcile(baseline: &ConfirmedMap, root: impl AsRef<Path>) -> Result<Reco
     baseline.validate()?;
     reconcile_with_rng(
         baseline.clone(),
-        root.as_ref(),
+        prepare_scan(root.as_ref())?,
         reserved_ids(baseline, None),
+        &HashMap::new(),
         random_bytes,
     )
 }
@@ -95,19 +106,69 @@ fn refresh_with_rng(
     random: impl FnMut() -> Result<[u8; 6], String>,
 ) -> Result<(Reconciled, Patch), String> {
     let composed = compose(map, patch)?;
-    let baseline = matching_baseline(composed, patch);
-    let current = reconcile_with_rng(baseline, root, reserved_ids(map, Some(patch)), random)?;
+    let mut baseline = matching_baseline(composed, patch);
+    let scan = prepare_scan(root)?;
+    let mut decisions = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    let mut forced = HashMap::new();
+    if !patch.decisions.is_empty() {
+        let positions = observation_positions(&scan.snapshot);
+        let old: HashMap<_, _> = map.units.iter().map(|unit| (&unit.id, unit)).collect();
+        let baseline_positions: HashMap<_, _> = baseline
+            .units
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| (unit.id.clone(), index))
+            .collect();
+        let mut claimed = HashSet::new();
+        for (id, decision) in &patch.decisions {
+            let Some(&index) = baseline_positions.get(&decision.output_id) else {
+                diagnostics.push(format!(
+                    "dropped correspondence decision for {}: its unit no longer exists",
+                    id.as_str()
+                ));
+                continue;
+            };
+            let target = positions
+                .get(&decision.observed)
+                .filter(|matches| matches.len() == decision.occurrences)
+                .and_then(|matches| matches.get(decision.occurrence))
+                .copied()
+                .filter(|&index| !scan.damaged[index] && claimed.insert(index));
+            if let Some(target) = target {
+                forced.insert(decision.output_id.clone(), target);
+                decisions.insert(id.clone(), decision.clone());
+            } else {
+                if !decision.applied {
+                    baseline.units[index] = old[id].clone();
+                }
+                diagnostics.push(format!(
+                    "dropped correspondence decision for {}: the saved observation is missing, ambiguous, or damaged",
+                    id.as_str()
+                ));
+            }
+        }
+    }
+    let mut current = reconcile_with_rng(
+        baseline,
+        scan,
+        reserved_ids(map, Some(patch)),
+        &forced,
+        random,
+    )?;
+    current.decisions = decisions;
+    current.diagnostics = diagnostics;
     let patch = diff_with_hint(map, &current, Some(patch))?;
     Ok((current, patch))
 }
 
-fn random_bytes() -> Result<[u8; 6], String> {
+pub(super) fn random_bytes() -> Result<[u8; 6], String> {
     let mut bytes = [0; 6];
     getrandom::fill(&mut bytes).map_err(|error| format!("OS randomness: {error}"))?;
     Ok(bytes)
 }
 
-fn reserved_ids(map: &ConfirmedMap, patch: Option<&Patch>) -> HashSet<PermanentId> {
+pub(super) fn reserved_ids(map: &ConfirmedMap, patch: Option<&Patch>) -> HashSet<PermanentId> {
     let mut used = HashSet::new();
     let mut reserve = |unit: &UnitRecord| {
         used.insert(unit.id.clone());
@@ -150,7 +211,7 @@ fn reserved_ids(map: &ConfirmedMap, patch: Option<&Patch>) -> HashSet<PermanentI
     used
 }
 
-fn allocate_id(
+pub(super) fn allocate_id(
     used: &mut HashSet<PermanentId>,
     random: &mut impl FnMut() -> Result<[u8; 6], String>,
 ) -> Result<PermanentId, String> {
@@ -165,20 +226,26 @@ fn allocate_id(
     Err("could not allocate an unused random permanent ID".into())
 }
 
-fn reconcile_with_rng(
-    prior: ConfirmedMap,
-    root: &Path,
-    mut used: HashSet<PermanentId>,
-    mut random: impl FnMut() -> Result<[u8; 6], String>,
-) -> Result<Reconciled, String> {
+fn prepare_scan(root: &Path) -> Result<PreparedScan, String> {
     let scan = scan_tex(root, "current");
     if scan.is_skipped() {
         return Err(format!("{}: latexdiff output, not scanned", root.display()));
     }
+    prepare_tex(scan)
+}
+
+fn reconcile_with_rng(
+    prior: ConfirmedMap,
+    scan: PreparedScan,
+    mut used: HashSet<PermanentId>,
+    forced: &HashMap<PermanentId, usize>,
+    mut random: impl FnMut() -> Result<[u8; 6], String>,
+) -> Result<Reconciled, String> {
     let base = prior.matching_snapshot();
     let texts: Vec<_> = prior.units.iter().map(UnitRecord::text).collect();
-    let (snapshot, procedure) =
-        reconcile_unit_records(&base, &texts, scan, || allocate_id(&mut used, &mut random))?;
+    let (snapshot, procedure) = reconcile_unit_records(&base, &texts, scan, forced, || {
+        allocate_id(&mut used, &mut random)
+    })?;
     snapshot.validate()?;
     // The synthetic matching baseline has no source text to convert back.
     let blocked = read_blocks_with(
@@ -192,6 +259,8 @@ fn reconcile_with_rng(
         procedure: Some(procedure),
         prior,
         blocked,
+        decisions: BTreeMap::new(),
+        diagnostics: Vec::new(),
     })
 }
 
@@ -223,6 +292,7 @@ fn read_blocks_with(
     stale_record: impl Fn(&crate::StaleUnit) -> Option<UnitRecord>,
 ) -> Vec<BlockedChange> {
     let current = SnapshotRecords::new(snapshot);
+    let mut positions = None;
     procedure
         .changes
         .iter()
@@ -246,11 +316,38 @@ fn read_blocks_with(
                 .collect();
             let mut seen = HashSet::new();
             retained.retain(|unit| seen.insert(unit.id.clone()));
-            let observed = change
+            let observed: Vec<_> = change
                 .after
                 .iter()
                 .map(|&index| current.observed(&snapshot.units[index]))
                 .collect();
+            let observed_details = if reason == BlockReason::Unresolved && !retained.is_empty() {
+                let positions = positions.get_or_insert_with(|| observation_positions(snapshot));
+                change
+                    .after
+                    .iter()
+                    .zip(&observed)
+                    .map(|(&position, observed)| {
+                        let matches = &positions[observed];
+                        let unit = &snapshot.units[position];
+                        let (nested_blocks, proof_of) =
+                            current.observation_metadata(unit, &observed.fragments);
+                        ObservationDetails {
+                            position,
+                            occurrence: matches
+                                .binary_search(&position)
+                                .expect("observed occurrence"),
+                            occurrences: matches.len(),
+                            heading: unit.heading.clone(),
+                            frame: unit.frame(),
+                            nested_blocks,
+                            proof_of,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let after_indices: HashMap<_, _> = change
                 .after
                 .iter()
@@ -291,6 +388,7 @@ fn read_blocks_with(
                     retained,
                     observed,
                     candidates,
+                    observed_details,
                 },
                 indices: change.after.clone(),
             })
@@ -382,7 +480,21 @@ fn diff_with_hint(
         }
     }
 
+    let pending_decisions = current
+        .decisions
+        .iter()
+        .filter(|(_, decision)| !decision.applied);
+    for (old, decision) in pending_decisions.clone() {
+        builder.connect(old, &decision.output_id);
+    }
     let mut groups = vec![Group::default(); builder.index.len()];
+    for (old, decision) in pending_decisions {
+        groups[builder.group(old)].decision = Some(if old == &decision.output_id {
+            EntryKind::Change
+        } else {
+            EntryKind::Replace
+        });
+    }
     for unit in &map.units {
         groups[builder.group(&unit.id)].before.push(unit);
     }
@@ -427,6 +539,21 @@ fn diff_with_hint(
             .cloned()
             .collect()
     };
+    let target_positions = if current
+        .blocked
+        .iter()
+        .any(|change| !change.block.observed_details.is_empty())
+    {
+        current
+            .snapshot
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(position, unit)| Some((unit.id.clone()?, position)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let patch = Patch {
         format_version: FORMAT_VERSION,
         base: map.canonical_hash()?,
@@ -434,6 +561,9 @@ fn diff_with_hint(
         entries,
         retained_order,
         unkeyed,
+        in_flight: None,
+        decisions: current.decisions.clone(),
+        target_positions,
     };
     patch.validate(map)?;
     Ok(patch)
@@ -562,6 +692,7 @@ struct Group<'a> {
     after: Vec<UnitRecord>,
     blocks: Vec<Block>,
     merged_into: BTreeMap<PermanentId, PermanentId>,
+    decision: Option<EntryKind>,
 }
 
 impl Group<'_> {
@@ -573,6 +704,7 @@ impl Group<'_> {
     ) -> Option<PatchEntry> {
         let kind = match (self.before.as_slice(), self.after.as_slice()) {
             _ if !self.blocks.is_empty() => EntryKind::Blocked,
+            _ if self.decision.is_some() => self.decision.expect("decided entry kind"),
             ([], []) => return None,
             ([], _) => EntryKind::Add,
             (_, []) => EntryKind::Delete,
@@ -644,6 +776,11 @@ pub fn show(map: &ConfirmedMap, patch: &Patch, id: &PermanentId) -> Result<Entry
             .collect(),
         merged_into: entry.merged_into.clone(),
         blocks: entry.blocks.clone(),
+        decision: entry
+            .before
+            .first()
+            .and_then(|old| patch.decisions.get(&old.id))
+            .cloned(),
     })
 }
 
@@ -654,17 +791,123 @@ pub fn apply(
     id: &PermanentId,
 ) -> Result<(ConfirmedMap, Patch), String> {
     patch.validate(map)?;
-    let (key, entry) =
-        entry_for(patch, id).ok_or_else(|| format!("no patch entry for {}", id.as_str()))?;
+    let Some((key, entry)) = entry_for(patch, id) else {
+        if patch.in_flight.as_ref().is_some_and(|transaction| {
+            transaction
+                .entry
+                .iter()
+                .chain(&transaction.entries)
+                .any(|entry| entry.ids().contains(id))
+        }) {
+            return Ok((map.clone(), patch.clone()));
+        }
+        return Err(format!("no patch entry for {}", id.as_str()));
+    };
     if entry.kind == EntryKind::Blocked {
         return Err(format!("patch entry for {} is blocked", id.as_str()));
     }
-    let next = apply_entries(map, patch, |candidate| candidate == key)?;
+    accept(map, patch, &HashSet::from([key]), true)
+}
+
+/// Accept all applicable entries of the selected kinds in one transaction.
+/// An empty kind list selects every applicable kind.
+pub fn apply_all(
+    map: &ConfirmedMap,
+    patch: &Patch,
+    kinds: &[EntryKind],
+) -> Result<(ConfirmedMap, Patch, ApplyReport), String> {
+    patch.validate(map)?;
+    let mut report = ApplyReport {
+        applied: BTreeMap::new(),
+        blocked: Vec::new(),
+        unkeyed_blocked: patch.unkeyed.len(),
+    };
+    for (key, entry) in &patch.entries {
+        if entry.kind == EntryKind::Blocked {
+            report.blocked.push(key.clone());
+        } else if kinds.is_empty() || kinds.contains(&entry.kind) {
+            report.applied.insert(key.clone(), entry.kind);
+        }
+    }
+    let selected = report.applied.keys().collect();
+    let (next, remaining) = accept(map, patch, &selected, false)?;
+    Ok((next, remaining, report))
+}
+
+fn accept(
+    map: &ConfirmedMap,
+    patch: &Patch,
+    selected: &HashSet<&PermanentId>,
+    single: bool,
+) -> Result<(ConfirmedMap, Patch), String> {
+    if selected.is_empty() {
+        return Ok((map.clone(), patch.clone()));
+    }
+    let next = apply_entries(map, patch, |key| selected.contains(key))?;
     let mut remaining = patch.clone();
-    remaining.entries.remove(key);
+    let mut entries: Vec<_> = patch
+        .entries
+        .keys()
+        .filter(|key| selected.contains(key))
+        .map(|key| remaining.entries.remove(key).expect("selected patch entry"))
+        .collect();
+    for (id, decision) in &mut remaining.decisions {
+        if selected.contains(id.min(&decision.output_id)) {
+            decision.applied = true;
+        }
+    }
     remaining.base = next.canonical_hash()?;
+    remaining.in_flight = Some(InFlight {
+        base_before: patch.base.clone(),
+        entry: if single { entries.pop() } else { None },
+        entries,
+    });
     remaining.validate(&next)?;
     Ok((next, remaining))
+}
+
+/// Replay a patch-first apply interrupted before the confirmed map was published.
+/// A map that already matches the patch needs no write.
+pub fn recover(map: &ConfirmedMap, patch: &Patch) -> Result<Option<ConfirmedMap>, String> {
+    let hash = map.canonical_hash()?;
+    if hash == patch.base {
+        return Ok(None);
+    }
+    let transaction = patch
+        .in_flight
+        .as_ref()
+        .filter(|transaction| transaction.base_before == hash)
+        .ok_or("patch base hash does not match the confirmed map (possible interrupted apply)")?;
+    if transaction.entry.is_some() != transaction.entries.is_empty() {
+        return Err("invalid in-flight apply entries".into());
+    }
+    let mut prior = patch.clone();
+    prior.base = hash;
+    prior.in_flight = None;
+    let mut selected = HashSet::new();
+    for entry in transaction.entry.iter().chain(&transaction.entries) {
+        let key = entry
+            .ids()
+            .first()
+            .copied()
+            .ok_or("empty in-flight apply entry")?
+            .clone();
+        if entry.kind == EntryKind::Blocked
+            || prior.entries.insert(key.clone(), entry.clone()).is_some()
+        {
+            return Err("invalid in-flight apply entry".into());
+        }
+        selected.insert(key);
+    }
+    // These decisions were marked applied when the patch was published.
+    // Replay needs only their full entries and therefore omits the markers.
+    prior
+        .decisions
+        .retain(|id, decision| !selected.contains(id.min(&decision.output_id)));
+    prior.validate(map)?;
+    let next = apply_entries(map, &prior, |key| selected.contains(key))?;
+    patch.validate(&next)?;
+    Ok(Some(next))
 }
 
 /// Accept all applicable work in memory, keeping A's records for blocked IDs.

@@ -168,6 +168,31 @@ impl<'a> SnapshotRecords<'a> {
     pub fn record(&self, unit: &Unit) -> Option<UnitRecord> {
         let id = unit.id.clone()?;
         let ObservedUnit { kind, fragments } = self.observed(unit);
+        let (nested_blocks, proof_of) = self.observation_metadata(unit, &fragments);
+
+        let mut annotations = unit.annotations.clone();
+        for key in [PROOF_HINTS, DAMAGE, FRAME] {
+            annotations.remove(key);
+        }
+        Some(UnitRecord {
+            id,
+            kind,
+            fragments,
+            content_hash: unit.content_hash.clone(),
+            heading: unit.heading.clone(),
+            frame: unit.frame(),
+            nested_blocks,
+            proof_of,
+            annotations,
+            split_parent: unit.split_parent.clone(),
+        })
+    }
+
+    pub fn observation_metadata(
+        &self,
+        unit: &Unit,
+        fragments: &[Fragment],
+    ) -> (Vec<NestedBlockRecord>, Option<ProofLink>) {
         let mut offset = 0;
         let offsets: Vec<_> = fragments
             .iter()
@@ -186,23 +211,10 @@ impl<'a> SnapshotRecords<'a> {
             0,
             &mut nested_blocks,
         );
-
-        let mut annotations = unit.annotations.clone();
-        for key in [PROOF_HINTS, DAMAGE, FRAME] {
-            annotations.remove(key);
-        }
-        Some(UnitRecord {
-            id,
-            kind,
-            fragments,
-            content_hash: unit.content_hash.clone(),
-            heading: unit.heading.clone(),
-            frame: unit.frame(),
+        (
             nested_blocks,
-            proof_of: unit.proof_of.as_ref().map(|link| self.proof(link)),
-            annotations,
-            split_parent: unit.split_parent.clone(),
-        })
+            unit.proof_of.as_ref().map(|link| self.proof(link)),
+        )
     }
 
     fn proof(&self, relation: &ProofRelation) -> ProofLink {
