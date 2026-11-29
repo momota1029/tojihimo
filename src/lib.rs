@@ -9,6 +9,7 @@ pub mod publication;
 pub mod reconciliation;
 mod sections;
 pub mod tex;
+pub mod v3;
 mod validation;
 
 pub use lookup::{LookupMatch, LookupOrder};

@@ -894,3 +894,148 @@ fn cli_refuses_to_publish_a_latexdiff_root() {
         assert_eq!(fs::read(&map).unwrap(), original);
     }
 }
+
+#[test]
+fn v3_commands_import_refresh_show_apply_and_read_current_without_writing() {
+    use tojihimo::v3::{ConfirmedMap, Patch};
+
+    let workspace = Workspace::new();
+    let root = workspace.path("main.tex");
+    fs::write(&root, "Original manuscript.").unwrap();
+    assert_success(workspace.run(&["init", "main.tex", "v1", "published.json"]));
+    let v2 = read_pair(&workspace.path("published.json")).source_map;
+    fs::write(
+        workspace.path("standalone.json"),
+        serde_json::to_vec(&v2).unwrap(),
+    )
+    .unwrap();
+    assert_success(workspace.run(&["map", "import", "published.json", "main.map"]));
+    assert_success(workspace.run(&["map", "import", "standalone.json", "second.map"]));
+    let map_before = fs::read(workspace.path("main.map")).unwrap();
+    assert_eq!(map_before, fs::read(workspace.path("second.map")).unwrap());
+
+    fs::write(&root, "Original manuscript.\n\nA distinctly new paragraph.").unwrap();
+    assert_success(workspace.run(&["patch", "refresh", "main.tex", "main.map", "main.patch"]));
+    let patch_before = fs::read(workspace.path("main.patch")).unwrap();
+    let root_before = fs::read(&root).unwrap();
+    let patch: Patch = serde_json::from_slice(&patch_before).unwrap();
+    let id = patch.entries.keys().next().unwrap().as_str();
+
+    let view_bytes =
+        assert_success(workspace.run(&["patch", "current", "main.tex", "main.map", "main.patch"]));
+    let view: Value = serde_json::from_slice(&view_bytes).unwrap();
+    assert_eq!(
+        view["units"][0]["statuses"],
+        serde_json::json!(["confirmed"])
+    );
+    assert_eq!(view["units"][1]["statuses"], serde_json::json!(["added"]));
+    assert_eq!(view["units"][1]["entry_key"], id);
+    assert_eq!(view["units"][1]["matches_saved_patch"], true);
+    assert_eq!(view["units"][1]["positions"][0]["source_path"], "main.tex");
+    let diff: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "show",
+        "main.map",
+        "main.patch",
+        id,
+    ])))
+    .unwrap();
+    assert_eq!(
+        diff["after"][0]["fragments"][0]["text"],
+        "A distinctly new paragraph."
+    );
+    assert_eq!(diff["after"][0]["id"], view["units"][1]["id"]);
+    assert_success(workspace.run(&[
+        "patch",
+        "current",
+        "main.tex",
+        "main.map",
+        "main.patch",
+        "--out",
+        "view.json",
+    ]));
+    assert_eq!(view_bytes, fs::read(workspace.path("view.json")).unwrap());
+
+    let mut draft = root_before.clone();
+    draft.extend_from_slice(b"\n\nZZZZZZZZZZZZZZZZZZZZZZZZZZ.");
+    fs::write(&root, &draft).unwrap();
+    let preview: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "current",
+        "main.tex",
+        "main.map",
+        "main.patch",
+    ])))
+    .unwrap();
+    assert_eq!(preview["units"][1]["entry_key"], id);
+    assert_eq!(preview["units"][1]["matches_saved_patch"], true);
+    assert_eq!(
+        preview["units"][2]["statuses"],
+        serde_json::json!(["added"])
+    );
+    assert_eq!(preview["units"][2]["matches_saved_patch"], false);
+    assert_eq!(preview["matches_saved_patch"], false);
+    assert_eq!(draft, fs::read(&root).unwrap());
+    fs::write(&root, &root_before).unwrap();
+
+    let refused = workspace.run(&[
+        "patch",
+        "current",
+        "main.tex",
+        "main.map",
+        "main.patch",
+        "--out",
+        "main.tex",
+    ]);
+    assert!(!refused.status.success());
+    assert_eq!(map_before, fs::read(workspace.path("main.map")).unwrap());
+    assert_eq!(
+        patch_before,
+        fs::read(workspace.path("main.patch")).unwrap()
+    );
+    assert_eq!(root_before, fs::read(&root).unwrap());
+    assert!(!workspace.path("main.map.lock").exists());
+
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", id]));
+    let map: ConfirmedMap =
+        serde_json::from_slice(&fs::read(workspace.path("main.map")).unwrap()).unwrap();
+    let remainder: Patch =
+        serde_json::from_slice(&fs::read(workspace.path("main.patch")).unwrap()).unwrap();
+    remainder.validate(&map).unwrap();
+    assert!(remainder.entries.is_empty());
+    assert_eq!(map.units[1].id.as_str(), id);
+    assert!(!workspace.path("main.map.lock").exists());
+
+    // Simulate interruption after the new patch was published and before the map rename.
+    fs::write(workspace.path("main.map"), &map_before).unwrap();
+    let result = workspace.run(&["patch", "apply", "main.map", "main.patch", id]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("base hash"));
+    assert_eq!(map_before, fs::read(workspace.path("main.map")).unwrap());
+    assert!(!workspace.path("main.map.lock").exists());
+}
+
+#[test]
+fn v3_refresh_and_apply_refuse_a_held_lock_while_current_can_read() {
+    let workspace = Workspace::new();
+    fs::write(workspace.path("main.tex"), "A single paragraph.").unwrap();
+    assert_success(workspace.run(&["init", "main.tex", "v1", "v2.json"]));
+    assert_success(workspace.run(&["map", "import", "v2.json", "main.map"]));
+    assert_success(workspace.run(&["patch", "refresh", "main.tex", "main.map", "main.patch"]));
+    let before = fs::read(workspace.path("main.patch")).unwrap();
+    fs::write(workspace.path("main.map.lock"), "held by another process").unwrap();
+    for args in [
+        ["patch", "refresh", "main.tex", "main.map", "main.patch"],
+        ["patch", "apply", "main.map", "main.patch", "p-000000000001"],
+    ] {
+        let output = workspace.run(&args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("map is locked"));
+    }
+    assert_success(workspace.run(&["patch", "current", "main.tex", "main.map", "main.patch"]));
+    assert_eq!(before, fs::read(workspace.path("main.patch")).unwrap());
+    assert_eq!(
+        fs::read_to_string(workspace.path("main.map.lock")).unwrap(),
+        "held by another process"
+    );
+}

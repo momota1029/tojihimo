@@ -20,11 +20,11 @@ use serde::{Deserialize, Serialize};
 
 use self::input::{Input, Token};
 
-const PROOF_HINTS: &str = "tojihimo.tex.proof_hints";
+pub(crate) const PROOF_HINTS: &str = "tojihimo.tex.proof_hints";
 const THEOREM_LABELS: &str = "tojihimo.tex.theorem_labels";
 const FIGURE_LABELS: &str = "tojihimo.tex.figure_labels";
-const FRAME: &str = "tojihimo.tex.frame";
-const DAMAGE: &str = "tojihimo.tex.damage";
+pub(crate) const FRAME: &str = "tojihimo.tex.frame";
+pub(crate) const DAMAGE: &str = "tojihimo.tex.damage";
 
 /// Literal metadata for a Beamer frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

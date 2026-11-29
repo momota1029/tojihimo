@@ -1,8 +1,10 @@
 # Tojihimo
 
 Tojihimo is a Rust library for versioned JSON source maps and change
-procedures for TeX manuscripts, with a command-line tool. Both contracts use
-`format_version: 2`. Version 1 is rejected. Its per-file fragments and replacement records do
+procedures for TeX manuscripts, with a command-line tool. The source-map and
+change-procedure contracts use `format_version: 2`. The confirmed-map and
+consumable-patch contracts use `format_version: 3`. Version 1 is rejected.
+Its per-file fragments and replacement records do
 not carry enough information to reconstruct traversal and correspondence
 history. Regenerate the artifacts from the original manuscripts to use
 version 2.
@@ -47,6 +49,11 @@ tojihimo update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
 tojihimo preview ROOT VERSION
 tojihimo lookup MAP SOURCE START END [file|document]
 tojihimo outline MAP [--units]
+tojihimo map import V2 OUT
+tojihimo patch refresh ROOT MAP PATCH
+tojihimo patch show MAP PATCH ID
+tojihimo patch apply MAP PATCH ID
+tojihimo patch current ROOT MAP PATCH [--out FILE]
 ```
 
 `VERSION` names the new snapshot. For `update`, it must be nonempty and unused
@@ -112,6 +119,87 @@ destination is overwritten when publication succeeds. There is no lock between
 concurrent updates, so the last rename wins. A process killed
 while writing can leave a `.tojihimo-*.tmp` file behind. The directory itself
 is not synced, so durability across a power failure is not guaranteed.
+
+## Confirmed maps and patches (v3)
+
+Keep the confirmed map (`.map`, called **A**) and outstanding patch
+(`.patch`) beside the manuscript and track both in Git. Import a v2
+published pair or standalone source map as a starting point:
+
+```sh
+tojihimo map import v3.json main.map
+tojihimo patch refresh main.tex main.map main.patch
+tojihimo patch current main.tex main.map main.patch
+```
+
+Use an `entry_key` from the card view as `ID` in
+`tojihimo patch show main.map main.patch ID` and
+`tojihimo patch apply main.map main.patch ID`. Show returns the exact old and
+new records as JSON. A split or merge is one entry and any participating
+unit ID finds the same entry. A blocked entry is readable through its old
+IDs and carries their last assigned text, current observations, and
+correspondence candidates. An observation without an old ID appears in
+`unkeyed`. Apply consumes one entry. Refresh creates a missing patch and
+replaces the patch on subsequent scans.
+
+- The map stores ordered units, exact text fragments with their source
+  names, content hashes, headings and frames, proof links, annotations,
+  and lineage. Nested block offsets are half-open UTF-8 byte ranges into
+  the concatenated unit text. Split parents stay on children.
+  `retired` reserves removed IDs, and `merged_into` links retired merge
+  members to their immediate successors. Import carries forward retired
+  IDs and merge links from v2 history along with the current units and
+  proof decisions. Import requires assigned units with no
+  pending IDs. Version 2 commands continue to use their own format and
+  counter-based IDs.
+- The patch binds to SHA-256 of A's compact JSON with lexicographically
+  sorted object keys. Each entry records the prior IDs and hashes, the exact
+  replacement records, and the first output's predecessor in C's order.
+  `target_order` supplies the predecessor of every output, including later
+  split children. Show lists these predecessors in `after_anchors`. Apply
+  places outputs after the nearest settled predecessor, walking past outputs
+  whose placement is pending. The final order is
+  independent of application order. Proof links or split parents can name an
+  ID whose entry is still pending in a partially applied map.
+- Refresh composes A with applicable entries and uses that result as the
+  reconciliation baseline. Pending observations carry last-known text
+  and order into later scans, including when an unaccepted addition becomes
+  blocked. The scanner produces **C**, a positional v2 snapshot in memory,
+  and refresh generates a new patch against A. Version 3 allocates IDs
+  with OS randomness in the existing `p-` plus 12 hex digit format and
+  skips live, pending, and retired IDs. Safely matched units keep their IDs.
+- The old side of v3 reconciliation supplies text, order, and source names.
+  When a scan is damaged, unique clean exact matches can still retain IDs.
+  Other prior identities remain pending until there is sufficient clean
+  evidence. The v2 updater's projection from old physical ranges is
+  available only with a v2 baseline. The confirmed map derives its section
+  tree from its ordered headings. Standalone Appendix markers, full file
+  texts, byte positions, and occurrence-specific scan evidence are in C.
+- `patch current` prints C and its reconciliation procedure, with card
+  statuses in document order and a separate `missing` list for prior
+  units without a current assigned occurrence. Each card includes its
+  source positions and section path. Its `unit_index` addresses the
+  snapshot unit's nested blocks, proof link, and scan annotations.
+  Scan diagnostics and damaged regions are in the procedure. The view
+  includes the patch derived from that scan. When a card's
+  `matches_saved_patch` is true, its entry key addresses the same diff in
+  the saved patch. Refresh before using CLI show or apply on a changed
+  draft entry. The view is transient unless `--out FILE` is requested.
+  That atomic export is a derived artifact. The command leaves A and the
+  patch files untouched.
+- Refresh and apply use an exclusive `MAP.lock` next to the confirmed
+  map. Files are staged and synced individually, then renamed. Apply stages
+  both files and renames the patch first. If interrupted between renames,
+  the patch's base hash exposes the mismatch and commands refuse the pair.
+  Restore a matching pair from Git or a backup before continuing. An
+  abrupt process exit can leave the lock and staging files behind. After
+  verifying no writer holds the lock, remove the stale lock. Directory
+  entries are not synced for power-loss durability.
+
+The library exposes these operations as `v3::{reconcile, diff, apply,
+compose, refresh, show, current}`. `v3::Reconciled::from_v2` adapts a
+v2 reconciliation with its evidence. Use the view's in-memory patch with
+`v3::show` when inspecting unsaved scan results.
 
 ## Library examples
 

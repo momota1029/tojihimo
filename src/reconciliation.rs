@@ -74,18 +74,6 @@ fn update(
         ));
     }
 
-    let scan::PreparedScan {
-        snapshot: mut target,
-        evidence,
-        damaged,
-        regions,
-        tex_scan,
-    } = scan;
-    let tex_damage = tex_scan
-        .as_ref()
-        .filter(|scan| !scan.is_clean())
-        .map(|_| damaged.as_slice());
-    let has_damage = tex_damage.is_some() || !regions.is_empty() || damaged.contains(&true);
     let base = &previous.snapshot;
     let provisional: HashSet<_> = previous
         .history
@@ -103,16 +91,100 @@ fn update(
     let active = (0..base.units.len()).filter(|index| !provisional.contains(index));
     let origins = damage::order_origins(base, active, stale.into_values());
 
+    let mut ids = IdAllocator::new(previous);
+    let (target, procedure) = reconcile_prepared(
+        Prior {
+            base,
+            origins,
+            provisional,
+            exact_texts: None,
+        },
+        scan,
+        initial,
+        || ids.allocate(),
+    )?;
+    let mut history = previous.history.clone();
+    history.push(HistoryEntry {
+        snapshot: base.clone(),
+        procedure,
+    });
+    let result = SourceMap {
+        format_version: FORMAT_VERSION,
+        snapshot: target,
+        history,
+    };
+    result.validate()?;
+    Ok(result)
+}
+
+/// Use document order, source names, and exact unit text without prior coordinates.
+pub(crate) fn reconcile_unit_records(
+    base: &Snapshot,
+    exact_texts: &[String],
+    scan: ScanResult,
+    allocate: impl FnMut() -> Result<PermanentId, String>,
+) -> Result<(Snapshot, ChangeProcedure), String> {
+    reconcile_prepared(
+        Prior {
+            base,
+            origins: damage::order_origins(base, 0..base.units.len(), std::iter::empty()),
+            provisional: HashSet::new(),
+            exact_texts: Some(exact_texts),
+        },
+        scan::prepare_tex(scan)?,
+        false,
+        allocate,
+    )
+}
+
+struct Prior<'a> {
+    base: &'a Snapshot,
+    origins: Vec<StaleOrigin<'a>>,
+    provisional: HashSet<usize>,
+    exact_texts: Option<&'a [String]>,
+}
+
+fn reconcile_prepared(
+    prior: Prior<'_>,
+    scan: scan::PreparedScan,
+    initial: bool,
+    mut allocate: impl FnMut() -> Result<PermanentId, String>,
+) -> Result<(Snapshot, ChangeProcedure), String> {
+    let Prior {
+        base,
+        origins,
+        provisional,
+        exact_texts,
+    } = prior;
+    let scan::PreparedScan {
+        snapshot: mut target,
+        evidence,
+        damaged,
+        regions,
+        tex_scan,
+    } = scan;
+    let tex_damage = tex_scan
+        .as_ref()
+        .filter(|scan| !scan.is_clean())
+        .map(|_| damaged.as_slice());
+    let has_damage = tex_damage.is_some() || !regions.is_empty() || damaged.contains(&true);
     let mut prior_texts = HashMap::new();
     let mut prior_damage = HashMap::new();
     for origin in &origins {
         prior_texts
             .entry(origin.snapshot.version.as_str())
-            .or_insert_with(|| matching::texts(origin.snapshot));
+            .or_insert_with(|| match exact_texts {
+                Some(texts) => matching::unit_texts(origin.snapshot, texts.iter().cloned()),
+                None => matching::texts(origin.snapshot),
+            });
         prior_damage
             .entry(origin.snapshot.version.as_str())
             .or_insert_with(|| {
-                damage::protected_units(origin.snapshot, &target, &regions, tex_damage)
+                if exact_texts.is_some() {
+                    vec![false; origin.snapshot.units.len()]
+                } else {
+                    damage::protected_units(origin.snapshot, &target, &regions, tex_damage)
+                }
             });
     }
     let units: Vec<_> = origins.iter().map(|origin| origin.unit()).collect();
@@ -125,10 +197,20 @@ fn update(
         .map(|origin| prior_damage[origin.snapshot.version.as_str()][origin.index])
         .chain(damaged.iter().map(|&damaged| damaged && !initial))
         .collect();
-    let matches = matching::correspondences(&units, &text, &target, &blocked);
+    let matches = matching::correspondences(
+        &units,
+        &text,
+        &target,
+        &blocked,
+        exact_texts.is_some() && has_damage,
+        exact_texts.is_some()
+            && !has_damage
+            && base.units.len() == target.units.len()
+            && (0..base.units.len())
+                .all(|index| source_paths(base, index) == source_paths(&target, index)),
+    );
 
     let reordered = relative_moves(&matches, &origins, base);
-    let mut ids = IdAllocator::new(previous);
     let mut continuations = vec![None; origins.len()];
     let mut changes: Vec<_> = provisional
         .into_iter()
@@ -191,7 +273,7 @@ fn update(
                 inherit(prior, &mut target.units[inheritor]);
                 for &child in &children {
                     if child != inheritor {
-                        target.units[child].id = Some(ids.allocate()?);
+                        target.units[child].id = Some(allocate()?);
                         target.units[child].split_parent = prior.id.clone();
                     }
                 }
@@ -239,7 +321,7 @@ fn update(
                 )
             }
             Correspondence::Insert(new) => {
-                target.units[new].id = Some(ids.allocate()?);
+                target.units[new].id = Some(allocate()?);
                 resolved(
                     ChangeKind::Insert,
                     &[],
@@ -311,18 +393,7 @@ fn update(
         damaged_regions: regions,
         tex_scan,
     };
-    let mut history = previous.history.clone();
-    history.push(HistoryEntry {
-        snapshot: base.clone(),
-        procedure,
-    });
-    let result = SourceMap {
-        format_version: FORMAT_VERSION,
-        snapshot: target,
-        history,
-    };
-    result.validate()?;
-    Ok(result)
+    Ok((target, procedure))
 }
 
 fn snapshots(map: &SourceMap) -> impl Iterator<Item = &Snapshot> {

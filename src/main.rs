@@ -9,12 +9,19 @@ use tojihimo::reconciliation::{initialize_tex, reconcile_tex};
 use tojihimo::tex::{preview_tex, scan_tex, DiagnosticKind, ScanResult, TexDiagnostic};
 use tojihimo::{ByteRange, LookupOrder, SectionEntry, Snapshot, SourceMap};
 
+mod v3_cli;
+
 const USAGE: &str = "Usage:
   tojihimo init ROOT VERSION OUTPUT
   tojihimo update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
   tojihimo preview ROOT VERSION
   tojihimo lookup MAP SOURCE START END [file|document]
   tojihimo outline MAP [--units]
+  tojihimo map import V2 OUT
+  tojihimo patch refresh ROOT MAP PATCH
+  tojihimo patch show MAP PATCH ID
+  tojihimo patch apply MAP PATCH ID
+  tojihimo patch current ROOT MAP PATCH [--out FILE]
 
 OUTPUT is one JSON file containing the source map and change procedure.
 Update publishes pending identities and unresolved candidates. With --strict,
@@ -85,6 +92,10 @@ fn run(args: &[OsString]) -> CliResult<()> {
         (Some("outline"), [map]) => outline(Path::new(map), false),
         (Some("outline"), [map, flag]) if flag == "--units" => outline(Path::new(map), true),
         (Some("outline"), [flag, map]) if flag == "--units" => outline(Path::new(map), true),
+        (Some("map"), [subcommand, input, output]) if subcommand == "import" => {
+            v3_cli::import(Path::new(input), Path::new(output))
+        }
+        (Some("patch"), args) => v3_cli::patch(args),
         _ => Err(USAGE.into()),
     }
 }

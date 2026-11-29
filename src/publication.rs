@@ -111,34 +111,48 @@ fn publish_with(
         map.publishable_procedure()
     }
     .map_err(invalid_data)?;
-    let file_name = destination.file_name().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "expected an output file path")
-    })?;
-    let directory = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .canonicalize()?;
-    let destination = directory.join(file_name);
-
-    let (mut stage, file) = Stage::create(&directory, &destination)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(
-        &mut writer,
+    let stage = StagedJson::new(
+        destination,
         &Pair {
             source_map: map,
             change_procedure: procedure,
         },
     )?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    writer.get_ref().sync_all()?;
-    drop(writer);
-
     before_rename()?;
-    fs::rename(&stage.path, destination)?;
-    stage.path.clear();
-    Ok(())
+    stage.publish()
+}
+
+/// A complete JSON file staged in its destination directory.
+pub struct StagedJson {
+    stage: Stage,
+    destination: PathBuf,
+}
+
+impl StagedJson {
+    pub fn new(destination: &Path, value: &impl Serialize) -> io::Result<Self> {
+        let file_name = destination.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "expected an output file path")
+        })?;
+        let directory = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let destination = directory.join(file_name);
+        let (stage, file) = Stage::create(&directory, &destination)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(Self { stage, destination })
+    }
+
+    pub fn publish(mut self) -> io::Result<()> {
+        fs::rename(&self.stage.path, &self.destination)?;
+        self.stage.path.clear();
+        Ok(())
+    }
 }
 
 fn invalid_data(reason: String) -> io::Error {

@@ -114,19 +114,26 @@ pub(super) fn texts(snapshot: &Snapshot) -> Vec<Text> {
         .iter()
         .map(|source| (source.path.as_str(), source.original_text.as_str()))
         .collect();
-    snapshot
-        .units
-        .iter()
+    let exact = snapshot.units.iter().map(|unit| {
+        unit.spans
+            .iter()
+            .map(|&index| {
+                let span = &snapshot.traversal[index];
+                &sources[span.source_path.as_str()][span.range.start..span.range.end]
+            })
+            .collect()
+    });
+    unit_texts(snapshot, exact)
+}
+
+pub(super) fn unit_texts(
+    snapshot: &Snapshot,
+    exact: impl IntoIterator<Item = String>,
+) -> Vec<Text> {
+    exact
+        .into_iter()
         .zip(snapshot.section_paths())
-        .map(|(unit, path)| {
-            let exact: String = unit
-                .spans
-                .iter()
-                .map(|&index| {
-                    let span = &snapshot.traversal[index];
-                    &sources[span.source_path.as_str()][span.range.start..span.range.end]
-                })
-                .collect();
+        .map(|(exact, path)| {
             let normalized = exact
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -151,11 +158,43 @@ pub(super) fn correspondences(
     old: &[&Text],
     target: &Snapshot,
     blocked: &[bool],
+    exact_only: bool,
+    replay_in_order: bool,
 ) -> Vec<Correspondence> {
     let target_texts = texts(target);
     let new: Vec<_> = target_texts.iter().collect();
+    if replay_in_order
+        && old
+            .iter()
+            .zip(&new)
+            .all(|(old, new)| old.exact == new.exact)
+        && base
+            .iter()
+            .zip(&target.units)
+            .all(|(old, new)| old.kind == new.kind)
+    {
+        return (0..base.len())
+            .map(|index| Correspondence::OneToOne {
+                old: index,
+                new: index,
+                rationale: "The ordered sequence of unit texts and sources is unchanged.".into(),
+                section_hint: false,
+            })
+            .collect();
+    }
     let mut assigned = vec![false; old.len() + new.len()];
     let mut matches = exact_matches(base, &target.units, old, &new, blocked, &mut assigned);
+    // A unit-side baseline has no prior physical coordinates to project damage onto.
+    let conservative;
+    let blocked = if exact_only {
+        conservative = vec![true; old.len()]
+            .into_iter()
+            .chain(blocked[old.len()..].iter().copied())
+            .collect::<Vec<_>>();
+        &conservative
+    } else {
+        blocked
+    };
     let old_mass: Vec<_> = old.iter().map(|text| text.mass()).collect();
     let new_mass: Vec<_> = new.iter().map(|text| text.mass()).collect();
 
