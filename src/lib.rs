@@ -10,6 +10,7 @@ mod proof_report;
 pub mod publication;
 pub mod reconciliation;
 mod sections;
+mod source_paths;
 pub mod tex;
 pub mod v3;
 mod validation;
@@ -259,6 +260,9 @@ pub struct MergeSuccessor {
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub version: String,
+    /// Root manuscript directory relative to the base used for source paths.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_prefix: String,
     pub sources: Vec<Source>,
     pub traversal: Vec<SourceSpan>,
     /// Units in order of their first traversal occurrence.

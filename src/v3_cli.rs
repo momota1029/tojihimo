@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use tojihimo::publication::{sync_directory, StagedJson};
+use tojihimo::tex::ScanOptions;
 use tojihimo::v3::{self, ConfirmedMap, Decision, DecisionAuthor, EntryKind, Patch};
 use tojihimo::{ChangeProcedure, PermanentId, Snapshot};
 
 use super::{
-    failed_input_path, parent_directory, print_json, read_map, resolve_symlinks, utf8, CliResult,
-    USAGE,
+    failed_input_path, parent_directory, print_json, read_map, resolve_symlinks, source_directory,
+    utf8, CliResult, USAGE,
 };
 
 pub(super) fn import(input: &Path, output: &Path) -> CliResult<()> {
@@ -60,10 +61,10 @@ pub(super) fn new_map(path: &Path) -> CliResult<()> {
     Ok(())
 }
 
-pub(super) fn patch(args: &[OsString]) -> CliResult<()> {
+pub(super) fn patch(args: &[OsString], scan_options: &ScanOptions) -> CliResult<()> {
     match args {
         [command, root, map, patch] if command == "refresh" => {
-            refresh(Path::new(root), PairPaths::new(map, patch)?)
+            refresh(Path::new(root), PairPaths::new(map, patch)?, scan_options)
         }
         [command, map, patch, id] if command == "show" => {
             let (map, patch) = PairPaths::new(map, patch)?.read_consistent(false)?;
@@ -90,16 +91,21 @@ pub(super) fn patch(args: &[OsString]) -> CliResult<()> {
                 [flag, path] if flag == "--out" => Some(Path::new(path)),
                 _ => return Err(USAGE.into()),
             };
-            current(Path::new(root), PairPaths::new(map, patch)?, output)
+            current(
+                Path::new(root),
+                PairPaths::new(map, patch)?,
+                output,
+                scan_options,
+            )
         }
         _ => Err(USAGE.into()),
     }
 }
 
-fn refresh(root: &Path, paths: PairPaths) -> CliResult<()> {
+fn refresh(root: &Path, paths: PairPaths, options: &ScanOptions) -> CliResult<()> {
     let _lock = MapLock::acquire(&paths.lock)?;
     let (map, patch) = paths.read_and_recover(true)?;
-    let (current, patch) = v3::refresh(&map, &patch, root)?;
+    let (current, patch) = v3::refresh_with_options(&map, &patch, root, options)?;
     protect_manuscript(
         root,
         &map,
@@ -154,9 +160,9 @@ fn apply(paths: PairPaths, id: &PermanentId) -> CliResult<()> {
 fn apply_all(paths: PairPaths, kinds: &[EntryKind]) -> CliResult<()> {
     let _lock = MapLock::acquire(&paths.lock)?;
     let (map, patch) = paths.read_and_recover(false)?;
-    let (map, patch, report) = v3::apply_all(&map, &patch, kinds)?;
-    if !report.applied.is_empty() {
-        publish_apply(&paths, &map, &patch, |_| Ok(()))?;
+    let (next_map, next_patch, report) = v3::apply_all(&map, &patch, kinds)?;
+    if !report.applied.is_empty() || map.path_prefix != next_map.path_prefix {
+        publish_apply(&paths, &next_map, &next_patch, |_| Ok(()))?;
     }
     print_json(&report)
 }
@@ -225,9 +231,14 @@ fn decide(paths: PairPaths, id: &PermanentId, mut options: &[OsString]) -> CliRe
     Ok(())
 }
 
-fn current(root: &Path, paths: PairPaths, output: Option<&Path>) -> CliResult<()> {
+fn current(
+    root: &Path,
+    paths: PairPaths,
+    output: Option<&Path>,
+    options: &ScanOptions,
+) -> CliResult<()> {
     let (map, patch) = paths.read_consistent(true)?;
-    let view = v3::current(&map, &patch, root)?;
+    let view = v3::current_with_options(&map, &patch, root, options)?;
     if let Some(output) = output {
         let output = resolve_symlinks(output)?;
         if [&paths.map, &paths.patch, &paths.lock].contains(&&output) {
@@ -338,26 +349,33 @@ fn protect_manuscript(
     let matches_output = |path: &Path| {
         resolve_symlinks(path).is_ok_and(|resolved| outputs.contains(&resolved.as_path()))
     };
-    let directory = parent_directory(root);
+    let directory = parent_directory(root).canonicalize().ok();
+    let prior_base = directory
+        .as_deref()
+        .and_then(|root| source_directory(root, &map.path_prefix));
+    let scan_base = directory
+        .as_deref()
+        .and_then(|root| source_directory(root, &snapshot.path_prefix));
     let prior = map
         .units
         .iter()
         .flat_map(|unit| &unit.fragments)
-        .map(|fragment| Path::new(&fragment.source_path));
+        .filter_map(|fragment| prior_base.map(|base| base.join(&fragment.source_path)));
     let scanned = snapshot
         .sources
         .iter()
-        .map(|source| Path::new(&source.path));
+        .filter_map(|source| scan_base.map(|base| base.join(&source.path)));
     let failed = procedure
         .and_then(|procedure| procedure.tex_scan.as_ref())
         .into_iter()
         .flat_map(|scan| &scan.diagnostics)
-        .filter_map(failed_input_path);
+        .filter_map(failed_input_path)
+        .map(|path| parent_directory(root).join(path));
     if matches_output(root)
         || prior
             .chain(scanned)
             .chain(failed)
-            .any(|path| matches_output(&directory.join(path)))
+            .any(|path| matches_output(&path))
     {
         return Err("a map, patch, lock, or current output names a manuscript source".into());
     }

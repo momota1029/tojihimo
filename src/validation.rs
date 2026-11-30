@@ -15,8 +15,10 @@ impl Snapshot {
         if self.version.is_empty() {
             return Err("snapshot version must not be empty".into());
         }
+        crate::source_paths::validate_prefix(&self.path_prefix)?;
         let mut sources = BTreeMap::new();
         for source in &self.sources {
+            crate::source_paths::validate_path(&source.path)?;
             if source.path.is_empty() || sources.insert(source.path.as_str(), source).is_some() {
                 return Err(format!("empty or duplicate source path: {:?}", source.path));
             }

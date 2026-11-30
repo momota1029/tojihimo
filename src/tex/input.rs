@@ -3,9 +3,10 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use crate::source_paths::relative_slash_path;
 use crate::{ByteRange, Source};
 
-use super::{DiagnosticKind, Severity, TexDiagnostic};
+use super::{DiagnosticKind, ScanOptions, Severity, TexDiagnostic};
 
 const MAX_DEPTH: usize = 64;
 const MAX_OCCURRENCES: usize = 10_000;
@@ -79,6 +80,9 @@ impl ControlLetters {
 pub(super) struct Input {
     control_letters: ControlLetters,
     base: PathBuf,
+    root_directory: PathBuf,
+    allow_parent: bool,
+    pub(super) path_prefix: String,
     paths: HashMap<PathBuf, usize>,
     frames: Vec<Frame>,
     expanded_bytes: usize,
@@ -88,12 +92,53 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn open(root: &Path) -> Result<Self, TexDiagnostic> {
+    pub(super) fn new(root: &Path, options: &ScanOptions) -> Result<Self, TexDiagnostic> {
         let parent = root.parent().filter(|p| !p.as_os_str().is_empty());
-        let base = parent
+        let root_directory = parent
             .unwrap_or_else(|| Path::new("."))
             .canonicalize()
             .map_err(|err| TexDiagnostic::at(root, DiagnosticKind::Io, err.to_string()))?;
+        let (base, path_prefix) = if let Some(base) = &options.base {
+            let invalid_base = |message: String| {
+                TexDiagnostic::at(
+                    root,
+                    DiagnosticKind::InvalidBase,
+                    format!("base directory {}: {message}", base.display()),
+                )
+            };
+            let canonical = base
+                .canonicalize()
+                .map_err(|err| invalid_base(err.to_string()))?;
+            if !canonical.is_dir() {
+                return Err(invalid_base("expected a directory".into()));
+            }
+            let prefix = root_directory
+                .strip_prefix(&canonical)
+                .ok()
+                .and_then(relative_slash_path)
+                .ok_or_else(|| {
+                    invalid_base("root manuscript directory must have a UTF-8 path inside the base directory".into())
+                })?;
+            (canonical, prefix)
+        } else {
+            (root_directory.clone(), String::new())
+        };
+        Ok(Self {
+            control_letters: ControlLetters::default(),
+            base,
+            root_directory,
+            allow_parent: options.base.is_some(),
+            path_prefix,
+            paths: HashMap::new(),
+            frames: Vec::new(),
+            expanded_bytes: 0,
+            occurrences: 0,
+            sources: Vec::new(),
+            tokens: Vec::new(),
+        })
+    }
+
+    pub(super) fn open_root(&mut self, root: &Path) -> Result<(), TexDiagnostic> {
         let Some(name) = root.file_name() else {
             return Err(TexDiagnostic::at(
                 root,
@@ -101,19 +146,9 @@ impl Input {
                 "expected a root file",
             ));
         };
-        let mut input = Self {
-            control_letters: ControlLetters::default(),
-            base,
-            paths: HashMap::new(),
-            frames: Vec::new(),
-            expanded_bytes: 0,
-            occurrences: 0,
-            sources: Vec::new(),
-            tokens: Vec::new(),
-        };
-        match input.push(Path::new(name), None, false)? {
+        match self.push(Path::new(name), None, false)? {
             Some(skipped) => Err(skipped),
-            None => Ok(input),
+            None => Ok(()),
         }
     }
 
@@ -137,10 +172,10 @@ impl Input {
             diagnostic.severity = Severity::Warning;
             return Err(diagnostic);
         }
-        if !path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-            || path.file_name().is_none()
+        if !path.components().all(|part| {
+            matches!(part, Component::Normal(_) | Component::CurDir)
+                || (self.allow_parent && part == Component::ParentDir)
+        }) || path.file_name().is_none()
         {
             return Err(self.diagnostic(
                 command,
@@ -160,7 +195,7 @@ impl Input {
         command: Option<Token>,
         include: bool,
     ) -> Result<Option<TexDiagnostic>, TexDiagnostic> {
-        let requested = self.base.join(path);
+        let requested = self.root_directory.join(path);
         let error_path = command.map_or_else(
             || requested.clone(),
             |site| self.base.join(&self.sources[site.source].path),
@@ -197,11 +232,21 @@ impl Input {
         let relative = canonical
             .strip_prefix(&self.base)
             .ok()
-            .and_then(Path::to_str)
+            .and_then(relative_slash_path)
             .ok_or_else(|| {
+                let (kind, boundary) = if self.allow_parent {
+                    let kind = if command.is_none() {
+                        DiagnosticKind::InvalidBase
+                    } else {
+                        DiagnosticKind::InvalidInput
+                    };
+                    (kind, format!("base directory {}", self.base.display()))
+                } else {
+                    (DiagnosticKind::InvalidInput, "root directory".into())
+                };
                 error(
-                    DiagnosticKind::InvalidInput,
-                    "source must have a UTF-8 path inside the root directory".into(),
+                    kind,
+                    format!("source must have a UTF-8 path inside the {boundary}"),
                 )
             })?;
         let remaining = MAX_EXPANDED_BYTES - self.expanded_bytes;
@@ -243,7 +288,7 @@ impl Input {
             }
             let id = self.sources.len();
             self.sources.push(Source {
-                path: relative.into(),
+                path: relative,
                 original_text,
                 range_index: Vec::new(),
             });

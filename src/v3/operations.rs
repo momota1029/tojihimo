@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::reconciliation::{prepare_tex, reconcile_unit_records, PreparedScan};
-use crate::tex::scan_tex;
+use crate::tex::{scan_tex_with_options, ScanOptions};
 use crate::{ChangeProcedure, PermanentId, Resolution, Snapshot, SourceMap};
 
 use super::conversion::SnapshotRecords;
@@ -47,6 +47,7 @@ impl Reconciled {
     /// Read C from an existing v2 reconciliation, including its pending evidence.
     pub fn from_v2(map: &SourceMap) -> Result<Self, String> {
         map.validate()?;
+        let map = map.with_path_prefix(&map.snapshot.path_prefix)?;
         let prior = match map.history.split_last() {
             Some((last, earlier)) => ConfirmedMap::from_v2_snapshots(
                 &last.snapshot,
@@ -80,10 +81,23 @@ impl Reconciled {
 
 /// Reconcile a unit-centered baseline with the current TeX manuscript.
 pub fn reconcile(baseline: &ConfirmedMap, root: impl AsRef<Path>) -> Result<Reconciled, String> {
+    reconcile_with_options(baseline, root, &ScanOptions::default())
+}
+
+/// Reconcile a baseline using the supplied source boundary.
+pub fn reconcile_with_options(
+    baseline: &ConfirmedMap,
+    root: impl AsRef<Path>,
+    options: &ScanOptions,
+) -> Result<Reconciled, String> {
     baseline.validate()?;
+    let scan = prepare_scan(root.as_ref(), options)?;
+    let matching = baseline
+        .with_path_prefix(&scan.snapshot.path_prefix)?
+        .into_owned();
     reconcile_with_rng(
-        baseline.clone(),
-        prepare_scan(root.as_ref())?,
+        matching,
+        scan,
         reserved_ids(baseline, None),
         &HashMap::new(),
         random_bytes,
@@ -96,28 +110,49 @@ pub fn refresh(
     patch: &Patch,
     root: impl AsRef<Path>,
 ) -> Result<(Reconciled, Patch), String> {
-    refresh_with_rng(map, patch, root.as_ref(), random_bytes)
+    refresh_with_options(map, patch, root, &ScanOptions::default())
+}
+
+/// Refresh a patch using the supplied source boundary.
+pub fn refresh_with_options(
+    map: &ConfirmedMap,
+    patch: &Patch,
+    root: impl AsRef<Path>,
+    options: &ScanOptions,
+) -> Result<(Reconciled, Patch), String> {
+    refresh_with_rng(map, patch, root.as_ref(), options, random_bytes)
 }
 
 fn refresh_with_rng(
     map: &ConfirmedMap,
     patch: &Patch,
     root: &Path,
+    options: &ScanOptions,
     random: impl FnMut() -> Result<[u8; 6], String>,
 ) -> Result<(Reconciled, Patch), String> {
     #[cfg(test)]
     let timer = crate::performance::time("v3 compose and baseline");
-    let composed = compose(map, patch)?;
-    let mut baseline = matching_baseline(composed, patch);
+    let mut composed = compose(map, patch)?;
     #[cfg(test)]
     drop(timer);
-    let scan = prepare_scan(root)?;
+    let scan = prepare_scan(root, options)?;
+    let prefix = &scan.snapshot.path_prefix;
+    if &composed.path_prefix != prefix {
+        composed = composed.with_path_prefix(prefix)?.into_owned();
+    }
+    let saved = patch.with_path_prefix(prefix)?;
+    let mut baseline = matching_baseline(composed, &saved);
     let mut decisions = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut forced = HashMap::new();
-    if !patch.decisions.is_empty() {
+    if !saved.decisions.is_empty() {
         let positions = observation_positions(&scan.snapshot);
-        let old: HashMap<_, _> = map.units.iter().map(|unit| (&unit.id, unit)).collect();
+        let normalized_map = map.with_path_prefix(prefix)?;
+        let old: HashMap<_, _> = normalized_map
+            .units
+            .iter()
+            .map(|unit| (&unit.id, unit))
+            .collect();
         let baseline_positions: HashMap<_, _> = baseline
             .units
             .iter()
@@ -125,7 +160,7 @@ fn refresh_with_rng(
             .map(|(index, unit)| (unit.id.clone(), index))
             .collect();
         let mut claimed = HashSet::new();
-        for (id, decision) in &patch.decisions {
+        for (id, decision) in &saved.decisions {
             let Some(&index) = baseline_positions.get(&decision.output_id) else {
                 diagnostics.push(format!(
                     "dropped correspondence decision for {}: its unit no longer exists",
@@ -230,10 +265,10 @@ pub(super) fn allocate_id(
     Err("could not allocate an unused random permanent ID".into())
 }
 
-fn prepare_scan(root: &Path) -> Result<PreparedScan, String> {
+fn prepare_scan(root: &Path, options: &ScanOptions) -> Result<PreparedScan, String> {
     #[cfg(test)]
     let _timer = crate::performance::time("scan and preparation");
-    let scan = scan_tex(root, "current");
+    let scan = scan_tex_with_options(root, "current", options);
     if scan.is_skipped() {
         return Err(format!("{}: latexdiff output, not scanned", root.display()));
     }
@@ -415,6 +450,8 @@ fn diff_with_hint(
     #[cfg(test)]
     let _timer = crate::performance::time("v3 diff");
     map.validate()?;
+    let prefix = &current.snapshot.path_prefix;
+    let normalized_map = map.with_path_prefix(prefix)?;
     let target = SnapshotRecords::new(&current.snapshot);
     let after: Vec<_> = current
         .snapshot
@@ -428,7 +465,7 @@ fn diff_with_hint(
         .enumerate()
         .map(|(index, id)| (id, index))
         .collect();
-    let old: HashMap<_, _> = map
+    let old: HashMap<_, _> = normalized_map
         .units
         .iter()
         .enumerate()
@@ -503,7 +540,7 @@ fn diff_with_hint(
             EntryKind::Replace
         });
     }
-    for unit in &map.units {
+    for unit in &normalized_map.units {
         groups[builder.group(&unit.id)].before.push(unit);
     }
     for unit in after {
@@ -565,6 +602,7 @@ fn diff_with_hint(
     let patch = Patch {
         format_version: FORMAT_VERSION,
         base: map.canonical_hash()?,
+        path_prefix: prefix.clone(),
         target_order,
         entries,
         retained_order,
@@ -766,7 +804,12 @@ pub fn show(map: &ConfirmedMap, patch: &Patch, id: &PermanentId) -> Result<Entry
     patch.validate(map)?;
     let (_, entry) =
         entry_for(patch, id).ok_or_else(|| format!("no patch entry for {}", id.as_str()))?;
-    let old: HashMap<_, _> = map.units.iter().map(|unit| (&unit.id, unit)).collect();
+    let normalized_map = map.with_path_prefix(&patch.path_prefix)?;
+    let old: HashMap<_, _> = normalized_map
+        .units
+        .iter()
+        .map(|unit| (&unit.id, unit))
+        .collect();
     let predecessors = patch.predecessors();
     Ok(EntryDiff {
         kind: entry.kind,
@@ -848,7 +891,7 @@ fn accept(
     selected: &HashSet<&PermanentId>,
     single: bool,
 ) -> Result<(ConfirmedMap, Patch), String> {
-    if selected.is_empty() {
+    if selected.is_empty() && map.path_prefix == patch.path_prefix {
         return Ok((map.clone(), patch.clone()));
     }
     let next = apply_entries(map, patch, |key| selected.contains(key))?;
@@ -886,7 +929,11 @@ pub fn recover(map: &ConfirmedMap, patch: &Patch) -> Result<Option<ConfirmedMap>
         .as_ref()
         .filter(|transaction| transaction.base_before == hash)
         .ok_or("patch base hash does not match the confirmed map (possible interrupted apply)")?;
-    if transaction.entry.is_some() != transaction.entries.is_empty() {
+    if (transaction.entry.is_some() && !transaction.entries.is_empty())
+        || (transaction.entry.is_none()
+            && transaction.entries.is_empty()
+            && map.path_prefix == patch.path_prefix)
+    {
         return Err("invalid in-flight apply entries".into());
     }
     let mut prior = patch.clone();
@@ -929,7 +976,10 @@ fn apply_entries(
     patch: &Patch,
     selected: impl Fn(&PermanentId) -> bool,
 ) -> Result<ConfirmedMap, String> {
+    let normalized_map = map.with_path_prefix(&patch.path_prefix)?;
+    let map = normalized_map.as_ref();
     let mut next = ConfirmedMap {
+        path_prefix: patch.path_prefix.clone(),
         retired: map.retired.clone(),
         merged_into: map.merged_into.clone(),
         ..ConfirmedMap::default()

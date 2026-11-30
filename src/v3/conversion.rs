@@ -59,6 +59,7 @@ impl ConfirmedMap {
                 .cloned(),
         );
         Self {
+            path_prefix: current.path_prefix.clone(),
             units,
             retired,
             merged_into,
@@ -120,6 +121,7 @@ impl ConfirmedMap {
             .collect();
         Snapshot {
             version: "v3-baseline".into(),
+            path_prefix: self.path_prefix.clone(),
             sources: Vec::new(),
             traversal,
             units,

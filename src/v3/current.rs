@@ -3,10 +3,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::tex::ScanOptions;
 use crate::{ChangeProcedure, HeadingLevel, PermanentId, Snapshot, SourceSpan};
 
 use super::operations::moved_ids;
-use super::{refresh, Block, ConfirmedMap, EntryKind, Patch, PatchEntry, UnitRecord};
+use super::{refresh_with_options, Block, ConfirmedMap, EntryKind, Patch, PatchEntry, UnitRecord};
 
 /// The current positional snapshot, its reconciliation evidence, and card statuses.
 #[derive(Clone, Debug, Serialize)]
@@ -77,7 +78,19 @@ pub fn current(
     saved: &Patch,
     root: impl AsRef<Path>,
 ) -> Result<CurrentView, String> {
-    let (reconciled, patch) = refresh(map, saved, root)?;
+    current_with_options(map, saved, root, &ScanOptions::default())
+}
+
+/// Scan a current view using the supplied source boundary.
+pub fn current_with_options(
+    map: &ConfirmedMap,
+    saved: &Patch,
+    root: impl AsRef<Path>,
+    options: &ScanOptions,
+) -> Result<CurrentView, String> {
+    let (reconciled, patch) = refresh_with_options(map, saved, root, options)?;
+    let normalized_map = map.with_path_prefix(&patch.path_prefix)?;
+    let map = normalized_map.as_ref();
     #[cfg(test)]
     let _timer = crate::performance::time("v3 current view");
     let diagnostics = reconciled.diagnostics().to_vec();

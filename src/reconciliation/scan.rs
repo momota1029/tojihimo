@@ -135,6 +135,13 @@ pub(crate) struct PreparedScan {
 }
 
 pub(crate) fn prepare_tex(scan: ScanResult) -> Result<PreparedScan, String> {
+    if let Some(diagnostic) = scan
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == crate::tex::DiagnosticKind::InvalidBase)
+    {
+        return Err(diagnostic.to_string());
+    }
     let evidence = scan.proof_relations();
     let ScanResult {
         mut snapshot,
@@ -232,6 +239,7 @@ pub(super) fn prepare(scan: ScannedSnapshot) -> Result<PreparedScan, String> {
 
     let mut snapshot = Snapshot {
         version: scan.version,
+        path_prefix: String::new(),
         sources: scan
             .sources
             .into_iter()

@@ -2,8 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tojihimo::reconciliation::{initialize_tex, reconcile_tex, ScannedProofRelation};
-use tojihimo::tex::{scan_tex, DiagnosticKind, ProofHints, ScanResult, Severity};
+use tojihimo::reconciliation::{
+    initialize_tex, initialize_tex_with_options, reconcile_tex, reconcile_tex_with_options,
+    ScannedProofRelation,
+};
+use tojihimo::tex::{
+    scan_tex, scan_tex_with_options, DiagnosticKind, ProofHints, ScanOptions, ScanResult, Severity,
+};
 use tojihimo::{
     ByteRange, ContentHash, ProofRelation, RecoveryKind, Resolution, Snapshot, SourceMap,
     SourceSpan, UnitKind, FORMAT_VERSION,
@@ -2809,4 +2814,193 @@ fn literal_table_environments_stay_structural_inside_a_float_and_at_top_level() 
     assert!(!scan.diagnostics.iter().any(|diagnostic| {
         diagnostic.message.contains("tabularx") || diagnostic.message.contains("longtable")
     }));
+}
+
+#[test]
+fn explicit_base_expands_parent_inputs_and_includes_with_exact_ranges() {
+    let outer = r"前\input{../cards/leaf}後";
+    let leaf = "éλ";
+    let chapter = "章だけ";
+    let manuscript = Manuscript::new(&[
+        (
+            "book/main.tex",
+            "\\input{../cards/nested/outer}\n\n\\input{../cards/leaf.tex}\n\n\\include{../cards/chapter}",
+        ),
+        ("cards/nested/outer.tex", outer),
+        ("cards/leaf.tex", leaf),
+        ("cards/chapter.tex", chapter),
+    ]);
+    let root = manuscript.0.join("book/main.tex");
+    let default = scan_tex(&root, "scan");
+    assert!(!default.clean);
+    assert!(default.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == DiagnosticKind::InvalidInput
+            && diagnostic
+                .message
+                .contains("expected a literal relative TeX path")
+    }));
+
+    let options = ScanOptions {
+        base: Some(manuscript.0.clone()),
+    };
+    let scan = scan_tex_with_options(&root, "scan", &options);
+    assert!(scan.clean, "{:?}", scan.diagnostics);
+    let snapshot = scan.snapshot;
+    snapshot.validate().unwrap();
+    assert_eq!(snapshot.path_prefix, "book");
+    assert_eq!(
+        snapshot
+            .sources
+            .iter()
+            .map(|source| source.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "book/main.tex",
+            "cards/nested/outer.tex",
+            "cards/leaf.tex",
+            "cards/chapter.tex"
+        ]
+    );
+    assert_eq!(
+        fragments(&snapshot, 0),
+        [
+            ("cards/nested/outer.tex", "前"),
+            ("cards/leaf.tex", leaf),
+            ("cards/nested/outer.tex", "後"),
+        ]
+    );
+    assert_eq!(fragments(&snapshot, 1), [("cards/leaf.tex", leaf)]);
+    assert_eq!(fragments(&snapshot, 2), [("cards/chapter.tex", chapter)]);
+    let leaf_ranges: Vec<_> = snapshot
+        .traversal
+        .iter()
+        .filter(|span| span.source_path == "cards/leaf.tex")
+        .map(|span| span.range.clone())
+        .collect();
+    assert_eq!(
+        leaf_ranges,
+        vec![
+            ByteRange {
+                start: 0,
+                end: leaf.len()
+            };
+            2
+        ]
+    );
+    let last = &snapshot.traversal[snapshot.units[2].spans[0]];
+    assert_eq!(
+        last.range,
+        ByteRange {
+            start: 0,
+            end: chapter.len()
+        }
+    );
+}
+
+#[test]
+fn explicit_base_refuses_outside_inputs_and_root() {
+    let manuscript = Manuscript::new(&[
+        ("project/book/main.tex", r"\input{../../outside}"),
+        ("outside.tex", "Outside."),
+    ]);
+    let options = ScanOptions {
+        base: Some(manuscript.0.join("project")),
+    };
+    let scan = scan_tex_with_options(manuscript.0.join("project/book/main.tex"), "scan", &options);
+    assert!(!scan.clean);
+    assert_eq!(scan.snapshot.sources.len(), 1);
+    assert!(scan.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == DiagnosticKind::InvalidInput
+            && diagnostic.message.contains("inside the base directory")
+    }));
+    let error =
+        initialize_tex_with_options(manuscript.0.join("outside.tex"), "v1", &options).unwrap_err();
+    assert!(error.contains("inside the base directory"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_base_refuses_symlinks_to_outside_sources() {
+    let manuscript = Manuscript::new(&[
+        ("project/book/main.tex", r"\input{../cards/alias}"),
+        ("project/cards/inside.tex", "Inside."),
+        ("outside.tex", "Outside."),
+    ]);
+    std::os::unix::fs::symlink(
+        manuscript.0.join("outside.tex"),
+        manuscript.0.join("project/cards/alias.tex"),
+    )
+    .unwrap();
+    let options = ScanOptions {
+        base: Some(manuscript.0.join("project")),
+    };
+    let scan = scan_tex_with_options(manuscript.0.join("project/book/main.tex"), "scan", &options);
+    assert!(!scan.clean);
+    assert_eq!(scan.snapshot.sources.len(), 1);
+    assert!(scan.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == DiagnosticKind::InvalidInput
+            && diagnostic.message.contains("inside the base directory")
+    }));
+}
+
+#[test]
+fn v2_reconciles_legacy_paths_and_preserves_ids_across_a_base_change() {
+    let manuscript = Manuscript::new(&[
+        ("book/main.tex", "\\input{part}\n\nMain text."),
+        (
+            "book/part.tex",
+            r"\begin{theorem}A result.\begin{lemma}A claim.\end{lemma}\end{theorem}",
+        ),
+    ]);
+    let root = manuscript.0.join("book/main.tex");
+    let old = initialize_tex(scan_tex(&root, "v1")).unwrap();
+    let old_json = serde_json::to_vec(&old).unwrap();
+    assert!(!String::from_utf8_lossy(&old_json).contains("path_prefix"));
+    let old: SourceMap = serde_json::from_slice(&old_json).unwrap();
+
+    let local = ScanOptions {
+        base: Some(manuscript.0.join("book")),
+    };
+    let same = initialize_tex_with_options(&root, "v1", &local).unwrap();
+    assert_eq!(serde_json::to_vec(&same).unwrap(), old_json);
+    let same = reconcile_tex_with_options(&old, &root, "v2", &local).unwrap();
+    let default = reconcile_tex(&old, scan_tex(&root, "v2")).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&same).unwrap(),
+        serde_json::to_vec(&default).unwrap()
+    );
+
+    let workspace = ScanOptions {
+        base: Some(manuscript.0.clone()),
+    };
+    let rebased = reconcile_tex_with_options(&old, &root, "v2", &workspace).unwrap();
+    rebased.validate().unwrap();
+    assert!(rebased.latest_procedure().unwrap().changes.is_empty());
+    assert_eq!(
+        rebased
+            .snapshot
+            .units
+            .iter()
+            .map(|unit| &unit.id)
+            .collect::<Vec<_>>(),
+        old.snapshot
+            .units
+            .iter()
+            .map(|unit| &unit.id)
+            .collect::<Vec<_>>()
+    );
+    let previous = &rebased.history.last().unwrap().snapshot;
+    for snapshot in [previous, &rebased.snapshot] {
+        assert_eq!(snapshot.path_prefix, "book");
+        assert_eq!(snapshot.sources[0].path, "book/main.tex");
+        assert_eq!(snapshot.sources[1].path, "book/part.tex");
+        assert_eq!(
+            snapshot.units[0].nested_blocks[0].fragments[0].source_path,
+            "book/part.tex"
+        );
+    }
+
+    let shrunk = reconcile_tex_with_options(&rebased, &root, "v3", &local).unwrap();
+    assert_eq!(shrunk.snapshot.sources, old.snapshot.sources);
+    assert_eq!(shrunk.snapshot.units, old.snapshot.units);
 }

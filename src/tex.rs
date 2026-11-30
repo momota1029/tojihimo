@@ -4,7 +4,9 @@ mod input;
 mod parser;
 mod preview;
 
-pub use preview::{preview_tex, CardPreview, PreviewCard, PreviewSection};
+pub use preview::{
+    preview_tex, preview_tex_with_options, CardPreview, PreviewCard, PreviewSection,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -314,6 +316,7 @@ pub enum DiagnosticKind {
     Io,
     InvalidUtf8,
     InvalidInput,
+    InvalidBase,
     InputCycle,
     Incomplete,
     Unsupported,
@@ -358,11 +361,29 @@ impl fmt::Display for TexDiagnostic {
 
 impl std::error::Error for TexDiagnostic {}
 
+/// Options shared by TeX scanning and operations that scan a manuscript.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Directory containing all permitted sources, including the root manuscript.
+    /// With no base, sources are restricted to the root directory and `..` is rejected.
+    pub base: Option<PathBuf>,
+}
+
 /// Read a root manuscript and recover units from incomplete or unsupported TeX.
 ///
 /// The root's directory is the working directory for literal input paths.
 /// See the README for the supported subset and recovery boundaries.
 pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResult {
+    scan_tex_with_options(root, version, &ScanOptions::default())
+}
+
+/// Scan with a caller-specified source boundary. Literal paths are still resolved
+/// from the root manuscript's directory, and stored paths are relative to the base.
+pub fn scan_tex_with_options(
+    root: impl AsRef<Path>,
+    version: impl Into<String>,
+    options: &ScanOptions,
+) -> ScanResult {
     let root = root.as_ref();
     let mut version = version.into();
     let mut initial = Vec::new();
@@ -374,7 +395,12 @@ pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResul
         ));
         version = "scan".into();
     }
-    match Input::open(root) {
+    let mut path_prefix = String::new();
+    match Input::new(root, options).and_then(|mut input| {
+        path_prefix.clone_from(&input.path_prefix);
+        input.open_root(root)?;
+        Ok(input)
+    }) {
         Ok(input) => {
             let (input, units, markers, issues) = parser::parse(input);
             assemble(input, version, units, markers, issues, initial)
@@ -385,6 +411,7 @@ pub fn scan_tex(root: impl AsRef<Path>, version: impl Into<String>) -> ScanResul
             ScanResult {
                 snapshot: Snapshot {
                     version,
+                    path_prefix,
                     sources: Vec::new(),
                     traversal: Vec::new(),
                     units: Vec::new(),
@@ -535,6 +562,7 @@ fn assemble(
     let mut result = ScanResult {
         snapshot: Snapshot {
             version,
+            path_prefix: input.path_prefix,
             sources,
             traversal,
             units,

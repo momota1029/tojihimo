@@ -1271,3 +1271,148 @@ fn v3_decide_new_retires_old_id_without_a_successor() {
     assert!(patch.decisions[id].applied);
     assert_eq!(patch.target_order, std::slice::from_ref(new_id));
 }
+
+#[test]
+fn cli_uses_base_relative_paths_for_v2_and_v3_workflows() {
+    use tojihimo::v3::{ConfirmedMap, Patch};
+
+    let workspace = Workspace::new();
+    let root = "book/main.tex";
+    let sibling = "cards/result.tex";
+    let main = "A stable manuscript paragraph.";
+    let card = "A result from a sibling directory.";
+    fs::create_dir(workspace.path("book")).unwrap();
+    fs::create_dir(workspace.path("cards")).unwrap();
+    fs::write(workspace.path(root), main).unwrap();
+    fs::write(workspace.path(sibling), card).unwrap();
+
+    assert_success(workspace.run(&["init", root, "v1", "legacy.json"]));
+    let legacy = read_pair(&workspace.path("legacy.json"));
+    let root_id = legacy.source_map.snapshot.units[0].id.as_ref().unwrap();
+    assert_success(workspace.run(&["map", "import", "legacy.json", "main.map"]));
+    let map_before = fs::read(workspace.path("main.map")).unwrap();
+
+    assert_success(workspace.run(&[
+        "--base",
+        ".",
+        "patch",
+        "refresh",
+        root,
+        "main.map",
+        "main.patch",
+    ]));
+    let patch: Patch =
+        serde_json::from_slice(&fs::read(workspace.path("main.patch")).unwrap()).unwrap();
+    let map: ConfirmedMap = serde_json::from_slice(&map_before).unwrap();
+    patch.validate(&map).unwrap();
+    assert!(patch.entries.is_empty());
+    assert_eq!(patch.path_prefix, "book");
+    assert_eq!(patch.target_order, std::slice::from_ref(root_id));
+
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", "--all"]));
+    let migrated = fs::read(workspace.path("main.map")).unwrap();
+    let map: ConfirmedMap = serde_json::from_slice(&migrated).unwrap();
+    assert_eq!(map.path_prefix, "book");
+    assert_eq!(&map.units[0].id, root_id);
+    assert_eq!(map.units[0].fragments[0].source_path, root);
+    // Simulate interruption between publishing the migrated patch and map.
+    fs::write(workspace.path("main.map"), &map_before).unwrap();
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", "--all"]));
+    assert_eq!(fs::read(workspace.path("main.map")).unwrap(), migrated);
+
+    fs::write(
+        workspace.path(root),
+        format!("{main}\n\n\\input{{../cards/result}}"),
+    )
+    .unwrap();
+    let preview: Value = serde_json::from_slice(&assert_success(
+        workspace.run(&["preview", root, "draft", "--base", "."]),
+    ))
+    .unwrap();
+    assert_eq!(preview["path_prefix"], "book");
+    assert_eq!(preview["cards"][1]["spans"][0]["source_path"], sibling);
+
+    assert_success(workspace.run(&[
+        "update",
+        "--base",
+        ".",
+        "--strict",
+        root,
+        "v2",
+        "legacy.json",
+        "updated.json",
+    ]));
+    let update = read_pair(&workspace.path("updated.json"));
+    assert_eq!(
+        update.source_map.snapshot.units[0].id.as_ref(),
+        Some(root_id)
+    );
+    let lookup: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "lookup",
+        "updated.json",
+        sibling,
+        "0",
+        "1",
+    ])))
+    .unwrap();
+    assert_eq!(lookup.as_array().unwrap().len(), 1);
+    fs::write(workspace.path(root), main).unwrap();
+    let shrunk = workspace.run(&["update", root, "v3", "updated.json", "narrow.json"]);
+    assert!(!shrunk.status.success());
+    assert!(String::from_utf8_lossy(&shrunk.stderr)
+        .contains("would escape the requested base directory"));
+    assert!(!workspace.path("narrow.json").exists());
+    fs::write(
+        workspace.path(root),
+        format!("{main}\n\n\\input{{../cards/result}}"),
+    )
+    .unwrap();
+
+    let init_overlap = workspace.run(&["init", "--base", ".", root, "v1", sibling]);
+    assert!(!init_overlap.status.success());
+    assert!(String::from_utf8_lossy(&init_overlap.stderr).contains("names a manuscript source"));
+    let current_overlap = workspace.run(&[
+        "patch",
+        "current",
+        "--base",
+        ".",
+        root,
+        "main.map",
+        "main.patch",
+        "--out",
+        sibling,
+    ]);
+    assert!(!current_overlap.status.success());
+    assert!(String::from_utf8_lossy(&current_overlap.stderr).contains("names a manuscript source"));
+    assert_eq!(fs::read_to_string(workspace.path(sibling)).unwrap(), card);
+
+    assert_success(workspace.run(&[
+        "patch",
+        "refresh",
+        "--base",
+        ".",
+        root,
+        "main.map",
+        "main.patch",
+    ]));
+    let view: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "current",
+        "--base",
+        ".",
+        root,
+        "main.map",
+        "main.patch",
+    ])))
+    .unwrap();
+    assert_eq!(view["snapshot"]["path_prefix"], "book");
+    assert_eq!(view["units"][0]["id"], root_id.as_str());
+    assert_eq!(view["units"][1]["positions"][0]["source_path"], sibling);
+    assert_eq!(view["matches_saved_patch"], true);
+
+    assert_success(workspace.run(&["patch", "apply", "main.map", "main.patch", "--all"]));
+    let map: ConfirmedMap =
+        serde_json::from_slice(&fs::read(workspace.path("main.map")).unwrap()).unwrap();
+    assert_eq!(&map.units[0].id, root_id);
+    assert_eq!(map.units[1].fragments[0].source_path, sibling);
+}

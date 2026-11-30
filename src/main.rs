@@ -6,31 +6,35 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tojihimo::publication::{publish_confirmed, publish_map, PublishedPair};
 use tojihimo::reconciliation::{initialize_tex, reconcile_tex};
-use tojihimo::tex::{preview_tex, scan_tex, DiagnosticKind, ScanResult, TexDiagnostic};
+use tojihimo::tex::{
+    preview_tex_with_options, scan_tex_with_options, DiagnosticKind, ScanOptions, ScanResult,
+    TexDiagnostic,
+};
 use tojihimo::{ByteRange, LookupOrder, SectionEntry, Snapshot, SourceMap};
 
 mod v3_cli;
 
 const USAGE: &str = "Usage:
-  tojihimo init ROOT VERSION OUTPUT
-  tojihimo update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
-  tojihimo preview ROOT VERSION
+  tojihimo [--base DIR] init ROOT VERSION OUTPUT
+  tojihimo [--base DIR] update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
+  tojihimo [--base DIR] preview ROOT VERSION
   tojihimo lookup MAP SOURCE START END [file|document]
   tojihimo outline MAP [--units]
   tojihimo map import V2 OUT
   tojihimo map new MAP
-  tojihimo patch refresh ROOT MAP PATCH
+  tojihimo [--base DIR] patch refresh ROOT MAP PATCH
   tojihimo patch show MAP PATCH ID
   tojihimo patch decide MAP PATCH ID (--as CANDIDATE_ID | --new) [--by human|llm] [--note TEXT]
   tojihimo patch apply MAP PATCH ID
   tojihimo patch apply MAP PATCH --all [--kind KIND]... [--except-blocked]
-  tojihimo patch current ROOT MAP PATCH [--out FILE]
+  tojihimo [--base DIR] patch current ROOT MAP PATCH [--out FILE]
 
 OUTPUT is one JSON file containing the source map and change procedure.
 Update publishes pending identities and unresolved candidates. With --strict,
 it prints a review proposal instead if damage or unresolved identities remain.
 PRIOR_MAP and MAP accept a published pair or a standalone source map.
-Lookup offsets are zero-based UTF-8 bytes. The default order is document.";
+Lookup offsets are zero-based UTF-8 bytes. The default order is document.
+--base DIR sets the boundary and path base for TeX sources.";
 
 type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -46,6 +50,42 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(args: &[OsString]) -> CliResult<()> {
+    let mut options = ScanOptions::default();
+    let args = if args.first().is_some_and(|flag| flag == "--base") {
+        let [_, base, rest @ ..] = args else {
+            return Err("--base requires a directory".into());
+        };
+        options.base = Some(base.into());
+        rest
+    } else {
+        args
+    };
+    let scans = match args {
+        [command, ..] if matches!(command.to_str(), Some("init" | "update" | "preview")) => true,
+        [command, flag, _, subcommand, ..] if command == "patch" && flag == "--base" => {
+            matches!(subcommand.to_str(), Some("refresh" | "current"))
+        }
+        [command, subcommand, ..] if command == "patch" => {
+            matches!(subcommand.to_str(), Some("refresh" | "current"))
+        }
+        _ => false,
+    };
+    if scans {
+        if let Some(index) = args.iter().position(|arg| arg == "--base") {
+            let base = args.get(index + 1).ok_or("--base requires a directory")?;
+            let rest = &args[index + 2..];
+            if options.base.is_some() || rest.iter().any(|arg| arg == "--base") {
+                return Err("--base may be specified once".into());
+            }
+            options.base = Some(base.into());
+            let args = [&args[..index], rest].concat();
+            return run_command(&args, &options);
+        }
+    }
+    run_command(args, &options)
+}
+
+fn run_command(args: &[OsString], options: &ScanOptions) -> CliResult<()> {
     let Some((command, args)) = args.split_first() else {
         return Err(USAGE.into());
     };
@@ -56,7 +96,7 @@ fn run(args: &[OsString]) -> CliResult<()> {
         }
         (Some("init"), [root, version, output]) => {
             let root = Path::new(root);
-            let map = initialize_tex(scan_manuscript(root, utf8(version)?)?)?;
+            let map = initialize_tex(scan_manuscript(root, utf8(version)?, options)?)?;
             publish(&map, root, None, Path::new(output), true)
         }
         (Some("update"), args) => {
@@ -73,12 +113,14 @@ fn run(args: &[OsString]) -> CliResult<()> {
             }
             let root = Path::new(root);
             let prior_path = Path::new(prior);
-            let scan = scan_manuscript(root, version)?;
+            let scan = scan_manuscript(root, version, options)?;
             let prior = read_map(prior_path)?;
             let map = reconcile_tex(&prior, scan)?;
             publish(&map, root, Some(prior_path), Path::new(output), strict)
         }
-        (Some("preview"), [root, version]) => print_json(&preview_tex(root, utf8(version)?)),
+        (Some("preview"), [root, version]) => {
+            print_json(&preview_tex_with_options(root, utf8(version)?, options))
+        }
         (Some("lookup"), [map, source, start, end, order @ ..]) if order.len() <= 1 => {
             let order = match order.first().map(|value| utf8(value)).transpose()? {
                 Some("file") => LookupOrder::FileSource,
@@ -101,13 +143,13 @@ fn run(args: &[OsString]) -> CliResult<()> {
         (Some("map"), [subcommand, output]) if subcommand == "new" => {
             v3_cli::new_map(Path::new(output))
         }
-        (Some("patch"), args) => v3_cli::patch(args),
+        (Some("patch"), args) => v3_cli::patch(args, options),
         _ => Err(USAGE.into()),
     }
 }
 
-fn scan_manuscript(root: &Path, version: &str) -> CliResult<ScanResult> {
-    let scan = scan_tex(root, version);
+fn scan_manuscript(root: &Path, version: &str, options: &ScanOptions) -> CliResult<ScanResult> {
+    let scan = scan_tex_with_options(root, version, options);
     if scan.is_skipped() {
         return Err(format!("{}: latexdiff output, not scanned", root.display()).into());
     }
@@ -246,7 +288,8 @@ fn publish(
                 .into_iter()
                 .flat_map(|scan| &scan.diagnostics)
                 .filter_map(failed_input_path);
-            sources.any(|source| matches_output(&directory.join(&source.path)))
+            source_directory(&directory, &map.snapshot.path_prefix)
+                .is_some_and(|base| sources.any(|source| matches_output(&base.join(&source.path))))
                 || failed_inputs.any(|path| matches_output(&directory.join(path)))
         });
     if matches_output(root) || overwrites_source {
@@ -294,7 +337,7 @@ fn failed_input_path(diagnostic: &TexDiagnostic) -> Option<&Path> {
         && path.components().all(|part| {
             matches!(
                 part,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
+                Component::Normal(_) | Component::CurDir | Component::ParentDir
             )
         })
         && !name.chars().any(char::is_whitespace))
@@ -354,6 +397,15 @@ fn absolute_entry(path: &Path) -> io::Result<PathBuf> {
         io::Error::new(io::ErrorKind::InvalidInput, "expected an output file path")
     })?;
     Ok(parent_directory(path).canonicalize()?.join(name))
+}
+
+fn source_directory<'a>(root_directory: &'a Path, prefix: &str) -> Option<&'a Path> {
+    let depth = if prefix.is_empty() {
+        0
+    } else {
+        prefix.split('/').count()
+    };
+    root_directory.ancestors().nth(depth)
 }
 
 fn parent_directory(path: &Path) -> &Path {

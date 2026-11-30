@@ -44,27 +44,34 @@ tojihimo outline v3.json --units
 The synopsis is:
 
 ```text
-tojihimo init ROOT VERSION OUTPUT
-tojihimo update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
-tojihimo preview ROOT VERSION
+tojihimo [--base DIR] init ROOT VERSION OUTPUT
+tojihimo [--base DIR] update [--strict] ROOT VERSION PRIOR_MAP OUTPUT
+tojihimo [--base DIR] preview ROOT VERSION
 tojihimo lookup MAP SOURCE START END [file|document]
 tojihimo outline MAP [--units]
 tojihimo map import V2 OUT
-tojihimo patch refresh ROOT MAP PATCH
+tojihimo [--base DIR] patch refresh ROOT MAP PATCH
 tojihimo patch show MAP PATCH ID
 tojihimo patch apply MAP PATCH ID
-tojihimo patch current ROOT MAP PATCH [--out FILE]
+tojihimo [--base DIR] patch current ROOT MAP PATCH [--out FILE]
 ```
 
 `VERSION` names the new snapshot. For `update`, it must be nonempty and unused
-in the prior map, including its history. `--strict` goes directly after
-`update`. `update`, `lookup`, and `outline` read a published pair or a standalone
+in the prior map, including its history. `--strict` precedes `ROOT`.
+`update`, `lookup`, and `outline` read a published pair or a standalone
 source map. `lookup` accepts half-open UTF-8 byte ranges. See [Source map](#source-map)
 for the matching rules and both orders. `outline` prints headings and `\appendix`
 markers in expanded document order, with indentation for nesting. Each heading
 shows the number of descendant units, including subheadings. `--units` also
 prints IDs for the other units, including any outside sections. Unassigned
 identities are displayed as pending.
+
+`--base DIR` sets the source boundary for `init`, `update`, `preview`,
+`patch refresh`, and `patch current`. For example, from the worktree top,
+`tojihimo --base . preview manuscript/main.tex draft` permits
+`\input{../cards/result}` to read `cards/result.tex`. `lookup` and `outline`
+read saved paths from the map. Use a base-relative source path for `lookup`
+when the map was produced with a base.
 
 The exit status is `0` on success and `1` for every failure, including usage
 errors and a strict refusal. `preview` prints cards as JSON with scan
@@ -221,8 +228,17 @@ appears in `unkeyed`.
 
 The library exposes these operations as `v3::{reconcile, diff, apply,
 apply_all, compose, decide, recover, refresh, show, current}`. `v3::Reconciled::from_v2` adapts a
-v2 reconciliation with its evidence. Use the view's in-memory patch with
-`v3::show` when inspecting unsaved scan results.
+v2 reconciliation with its evidence. Use `reconcile_with_options`,
+`refresh_with_options`, or `current_with_options` to supply `tex::ScanOptions`.
+`decide`, `apply`, and `apply_all` use the saved patch directly. Use the view's
+in-memory patch with `v3::show` when inspecting unsaved scan results.
+
+Confirmed maps and patches store the root directory's `path_prefix` relative
+to their own source base. An omitted prefix means the root directory was the
+base. Refresh translates the confirmed and pending source paths into the scan's
+coordinates before matching. A patch still binds to the original confirmed
+map's hash. Applying it stores the patch's prefix and normalizes the confirmed
+map's paths, including when `apply --all` accepts only a base change.
 
 ## Library examples
 
@@ -320,13 +336,19 @@ Use `tojihimo::tex::scan_tex(root, version)` to read a UTF-8 manuscript.
 It returns a `ScanResult` with a version 2 `Snapshot`, diagnostics, damaged
 regions, and a `clean` flag. The snapshot's units have unassigned
 permanent IDs. A scan reads files without invoking TeX or writing to the
-manuscript.
+manuscript. To set a base, pass `&tex::ScanOptions { base: Some(dir.into()) }`
+to `tex::scan_tex_with_options` or `tex::preview_tex_with_options`. Pass the
+resulting scan to `reconciliation::initialize_tex` or `reconciliation::reconcile_tex`,
+or scan and reconcile in one call with their `_with_options` variants.
 
 - The root file's directory is the working directory for literal relative
   input paths. The scanner follows braced `\input{path}` and `\include{path}`
   and bare `\input path`. It adds `.tex` when the path has no extension.
-  Input paths must remain inside that directory, including through symlinks.
-  Each occurrence is traversed in place. `\input` can continue the current
+  This rule also applies to commands in included files. By default, the
+  root directory is the source boundary and `..` is rejected. With a base,
+  `..` is allowed and the root and every input must resolve inside the base
+  after resolving symlinks and parent components. Each occurrence is
+  traversed in place. `\input` can continue the current
   unit in another file, including inside TikZ. `\include` is an outer-level
   boundary and may contain `\input`. Nested `\include` is kept opaque.
   Successful input commands are omitted from the expanded traversal.
@@ -410,7 +432,7 @@ manuscript.
 
 Nonliteral input filenames and category-code changes that can affect lexing
 are warnings. Errors cover unreadable files, invalid UTF-8, input paths that
-leave the root directory, input cycles, scan limits, and incomplete
+leave the source boundary, input cycles, scan limits, and incomplete
 recognized structure such as unclosed braces, math, or outer environments. An unreadable
 root yields an empty snapshot and a diagnostic at byte zero.
 
@@ -488,7 +510,12 @@ document order.
 A source map contains the current `snapshot` and a `history` array. Each
 snapshot has a nonempty, opaque `version` and stores the complete
 `original_text` for every source, including its original line endings.
-Source paths are unique, nonempty, case-sensitive identifiers.
+Source paths are unique, nonempty, case-sensitive paths relative to the base,
+with `/` separators and no `.` or `..` components. The optional `path_prefix`
+is the root directory's path relative to that base. An empty or omitted prefix
+means source paths are relative to the root directory. Reconciliation translates
+current and historical paths when the base changes, preserving byte ranges and
+IDs. Reconciliation fails if a stored path would fall outside the requested base.
 
 - `traversal` lists source-range occurrences in document order. Each entry
   names its `source_path` and a zero-based, half-open UTF-8 byte `range`

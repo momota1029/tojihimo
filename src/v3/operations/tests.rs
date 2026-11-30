@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::reconciliation::{initialize_tex, reconcile_tex};
+use crate::tex::scan_tex;
 use crate::v3::{current, UnitStatus};
 use crate::{ContentHash, ProofDecisionAuthor, ProofRelation};
 
@@ -201,17 +202,25 @@ fn refresh_preserves_new_ids_and_skips_random_collisions() {
 
     manuscript.write("A stable introductory paragraph.\n\nBBBBBBBBBBBBBBBBBBBB");
     let mut rng = [1, 2, 3].into_iter();
-    let (_, patch) = refresh_with_rng(&map, &Patch::empty(&map).unwrap(), &manuscript.root, || {
-        Ok(bytes(rng.next().unwrap()))
-    })
+    let (_, patch) = refresh_with_rng(
+        &map,
+        &Patch::empty(&map).unwrap(),
+        &manuscript.root,
+        &ScanOptions::default(),
+        || Ok(bytes(rng.next().unwrap())),
+    )
     .unwrap();
     assert!(patch.entries.contains_key(&id(3)));
 
     manuscript.write("A stable introductory paragraph.\n\nBBBBBBBBBBBBBBBBBBBx\n\nCCCCCCCCCCCCCCCCCCCC\n\nDDDDDDDDDDDDDDDDDDDD");
     let mut rng = [1, 2, 3, 4, 4, 5].into_iter();
-    let (current, refreshed) = refresh_with_rng(&map, &patch, &manuscript.root, || {
-        Ok(bytes(rng.next().unwrap()))
-    })
+    let (current, refreshed) = refresh_with_rng(
+        &map,
+        &patch,
+        &manuscript.root,
+        &ScanOptions::default(),
+        || Ok(bytes(rng.next().unwrap())),
+    )
     .unwrap();
     assert_eq!(current.snapshot.units[1].id, Some(id(3)));
     assert_eq!(
@@ -410,13 +419,72 @@ fn refreshed_patch_serializes_identically_to_legacy_matching() {
     );
     let run = || {
         let mut id = 0u64;
-        let (current, patch) = refresh_with_rng(&map, &saved, &manuscript.root, || {
-            id += 1;
-            Ok(id.to_be_bytes()[2..].try_into().unwrap())
-        })
+        let (current, patch) = refresh_with_rng(
+            &map,
+            &saved,
+            &manuscript.root,
+            &ScanOptions::default(),
+            || {
+                id += 1;
+                Ok(id.to_be_bytes()[2..].try_into().unwrap())
+            },
+        )
         .unwrap();
         serde_json::to_vec(&(current.snapshot(), current.procedure(), patch)).unwrap()
     };
     let legacy = crate::performance::with_legacy(run);
     assert_eq!(run(), legacy);
+}
+
+#[test]
+fn base_change_preserves_saved_v3_correspondence() {
+    use crate::v3::{decide, Decision, DecisionAuthor};
+
+    let mut manuscript = Manuscript::new();
+    let book = manuscript.directory.join("book");
+    fs::create_dir(&book).unwrap();
+    manuscript.root = book.join("main.tex");
+    let original = "Paragraph whose correspondence needs review.";
+    manuscript.write(original);
+    let map = manuscript.confirmed();
+    let id = &map.units[0].id;
+
+    let empty = Patch::empty(&map).unwrap();
+    let local = ScanOptions { base: Some(book) };
+    let (_, default_patch) = refresh(&map, &empty, &manuscript.root).unwrap();
+    let (_, local_patch) = refresh_with_options(&map, &empty, &manuscript.root, &local).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&default_patch).unwrap(),
+        serde_json::to_vec(&local_patch).unwrap()
+    );
+
+    manuscript.write(&format!("{original}\n\n{original}"));
+    let (_, blocked) = refresh(&map, &empty, &manuscript.root).unwrap();
+    let saved = decide(
+        &map,
+        &blocked,
+        id,
+        Decision::As(0),
+        DecisionAuthor::Human,
+        None,
+    )
+    .unwrap();
+    let (applied, remaining) = apply(&map, &saved, id).unwrap();
+
+    let workspace = ScanOptions {
+        base: Some(manuscript.directory.clone()),
+    };
+    for (map, patch) in [(&map, &saved), (&applied, &remaining)] {
+        let (reconciled, patch) =
+            refresh_with_options(map, patch, &manuscript.root, &workspace).unwrap();
+        assert!(reconciled.diagnostics().is_empty());
+        assert!(reconciled.snapshot.unit_by_id(id).is_some());
+        assert_eq!(patch.path_prefix, "book");
+        assert_eq!(
+            patch.decisions[id].observed.fragments[0].source_path,
+            "book/main.tex"
+        );
+        assert_eq!(patch.decisions[id].output_id, *id);
+        patch.validate(map).unwrap();
+    }
 }

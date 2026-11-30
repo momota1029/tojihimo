@@ -6,8 +6,10 @@ mod proofs;
 mod scan;
 mod transport;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
+use std::path::Path;
 
 use crate::{
     Candidate, Change, ChangeKind, ChangeProcedure, HistoryEntry, MergeSuccessor, PermanentId,
@@ -15,7 +17,7 @@ use crate::{
     FORMAT_VERSION, INITIAL_VERSION,
 };
 
-use crate::tex::{is_scan_annotation, ScanResult};
+use crate::tex::{is_scan_annotation, scan_tex_with_options, ScanOptions, ScanResult};
 use crate::validation::StaleOrigin;
 
 use self::matching::Correspondence;
@@ -35,6 +37,16 @@ pub fn reconcile_tex(previous: &SourceMap, scan: ScanResult) -> Result<SourceMap
     update(previous, scan::prepare_tex(scan)?, false)
 }
 
+/// Scan and reconcile a TeX manuscript with a caller-specified source boundary.
+pub fn reconcile_tex_with_options(
+    previous: &SourceMap,
+    root: impl AsRef<Path>,
+    version: impl Into<String>,
+    options: &ScanOptions,
+) -> Result<SourceMap, String> {
+    reconcile_tex(previous, scan_tex_with_options(root, version, options))
+}
+
 /// Build the first source map. The empty `initial` baseline records the origin of
 /// all freshly assigned IDs, including units the first scan marked as damaged.
 pub fn initialize(scan: ScannedSnapshot) -> Result<SourceMap, String> {
@@ -46,12 +58,22 @@ pub fn initialize_tex(scan: ScanResult) -> Result<SourceMap, String> {
     initialize_prepared(scan::prepare_tex(scan)?)
 }
 
+/// Scan and build the first TeX map with a caller-specified source boundary.
+pub fn initialize_tex_with_options(
+    root: impl AsRef<Path>,
+    version: impl Into<String>,
+    options: &ScanOptions,
+) -> Result<SourceMap, String> {
+    initialize_tex(scan_tex_with_options(root, version, options))
+}
+
 fn initialize_prepared(scan: scan::PreparedScan) -> Result<SourceMap, String> {
     let baseline = SourceMap {
         format_version: FORMAT_VERSION,
         history: Vec::new(),
         snapshot: Snapshot {
             version: INITIAL_VERSION.into(),
+            path_prefix: scan.snapshot.path_prefix.clone(),
             sources: Vec::new(),
             traversal: Vec::new(),
             units: Vec::new(),
@@ -67,7 +89,13 @@ fn update(
     scan: scan::PreparedScan,
     initial: bool,
 ) -> Result<SourceMap, String> {
-    let stale = previous.validated_stale()?;
+    let prior_stale = previous.validated_stale()?;
+    let previous = previous.with_path_prefix(&scan.snapshot.path_prefix)?;
+    let stale = match &previous {
+        Cow::Borrowed(_) => prior_stale,
+        Cow::Owned(rebased) => rebased.validated_stale()?,
+    };
+    let previous = previous.as_ref();
     if snapshots(previous).any(|snapshot| snapshot.version == scan.snapshot.version) {
         return Err(format!(
             "duplicate snapshot version {:?}",

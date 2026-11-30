@@ -5,7 +5,9 @@ use serde::Serialize;
 
 use crate::{Heading, HeadingLevel, NestedBlock, PermanentId, ProofRelation, SourceSpan, UnitKind};
 
-use super::{scan_tex, DamagedRegion, Frame, ScanResult, TexDiagnostic, UnitDamage};
+use super::{
+    scan_tex_with_options, DamagedRegion, Frame, ScanOptions, ScanResult, TexDiagnostic, UnitDamage,
+};
 
 /// A read-only card for one tracked occurrence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -43,6 +45,8 @@ pub struct PreviewSection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CardPreview {
     pub version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path_prefix: String,
     pub cards: Vec<PreviewCard>,
     pub diagnostics: Vec<TexDiagnostic>,
     pub damaged_regions: Vec<DamagedRegion>,
@@ -51,12 +55,21 @@ pub struct CardPreview {
 
 /// Scan a manuscript for display, recovering cards from incomplete TeX.
 pub fn preview_tex(root: impl AsRef<Path>, version: impl Into<String>) -> CardPreview {
+    preview_tex_with_options(root, version, &ScanOptions::default())
+}
+
+/// Scan a manuscript for display using the supplied source boundary.
+pub fn preview_tex_with_options(
+    root: impl AsRef<Path>,
+    version: impl Into<String>,
+    options: &ScanOptions,
+) -> CardPreview {
     let ScanResult {
         snapshot,
         diagnostics,
         damaged_regions,
         clean,
-    } = scan_tex(root, version);
+    } = scan_tex_with_options(root, version, options);
     let sources: HashMap<_, _> = snapshot
         .sources
         .iter()
@@ -106,6 +119,7 @@ pub fn preview_tex(root: impl AsRef<Path>, version: impl Into<String>) -> CardPr
         .collect();
     CardPreview {
         version: snapshot.version,
+        path_prefix: snapshot.path_prefix,
         cards,
         diagnostics,
         damaged_regions,

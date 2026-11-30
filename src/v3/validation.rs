@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::source_paths::{validate_path, validate_prefix};
 use crate::tex::{DAMAGE, FRAME, PROOF_HINTS};
 use crate::{ContentHash, PermanentId, UnitKind};
 
@@ -66,6 +67,7 @@ where
 impl ConfirmedMap {
     pub fn validate(&self) -> Result<(), String> {
         check_version(self.format_version)?;
+        validate_prefix(&self.path_prefix)?;
         let mut active = HashMap::new();
         for unit in &self.units {
             unit.validate()?;
@@ -226,14 +228,12 @@ fn valid_proof(link: &ProofLink, id: &PermanentId) -> bool {
 }
 
 fn validate_fragments(fragments: &[Fragment]) -> Result<(), String> {
-    if fragments.is_empty()
-        || fragments
-            .iter()
-            .any(|fragment| fragment.source_path.is_empty())
-    {
+    if fragments.is_empty() {
         return Err("a unit needs fragments with nonempty source paths".into());
     }
-    Ok(())
+    fragments
+        .iter()
+        .try_for_each(|fragment| validate_path(&fragment.source_path))
 }
 
 impl Patch {
@@ -247,7 +247,13 @@ impl Patch {
             );
         }
 
-        let old: HashMap<_, _> = map.units.iter().map(|unit| (&unit.id, unit)).collect();
+        validate_prefix(&self.path_prefix)?;
+        let normalized_map = map.with_path_prefix(&self.path_prefix)?;
+        let old: HashMap<_, _> = normalized_map
+            .units
+            .iter()
+            .map(|unit| (&unit.id, unit))
+            .collect();
         let order: HashMap<_, _> = self
             .target_order
             .iter()
@@ -419,6 +425,16 @@ impl Patch {
             };
             if !valid || decision.occurrence >= decision.occurrences {
                 return Err(format!("invalid saved decision for {}", id.as_str()));
+            }
+        }
+        if let Some(transaction) = &self.in_flight {
+            for entry in transaction.entry.iter().chain(&transaction.entries) {
+                for unit in &entry.after {
+                    unit.validate()?;
+                }
+                for block in &entry.blocks {
+                    block.validate()?;
+                }
             }
         }
         for block in &self.unkeyed {

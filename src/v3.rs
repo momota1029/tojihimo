@@ -3,12 +3,17 @@ mod conversion;
 mod current;
 mod decision;
 mod operations;
+mod source_paths;
 mod validation;
 
-pub use current::{current, CurrentSection, CurrentUnit, CurrentView, MissingUnit, UnitStatus};
+pub use current::{
+    current, current_with_options, CurrentSection, CurrentUnit, CurrentView, MissingUnit,
+    UnitStatus,
+};
 pub use decision::decide;
 pub use operations::{
-    apply, apply_all, compose, diff, reconcile, recover, refresh, show, Reconciled,
+    apply, apply_all, compose, diff, reconcile, reconcile_with_options, recover, refresh,
+    refresh_with_options, show, Reconciled,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -33,6 +38,9 @@ fn deserialize_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
 pub struct ConfirmedMap {
     #[serde(deserialize_with = "deserialize_version")]
     pub format_version: u32,
+    /// Root manuscript directory relative to the base used for fragment paths.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_prefix: String,
     pub units: Vec<UnitRecord>,
     #[serde(deserialize_with = "validation::unique_set")]
     pub retired: BTreeSet<PermanentId>,
@@ -44,6 +52,7 @@ impl Default for ConfirmedMap {
     fn default() -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            path_prefix: String::new(),
             units: Vec::new(),
             retired: BTreeSet::new(),
             merged_into: BTreeMap::new(),
@@ -133,6 +142,9 @@ pub struct Patch {
     #[serde(deserialize_with = "deserialize_version")]
     pub format_version: u32,
     pub base: ContentHash,
+    /// Root manuscript directory relative to the base used for patch fragments.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_prefix: String,
     /// The assigned IDs in C's order. This also specifies each output unit's predecessor.
     pub target_order: Vec<PermanentId>,
     /// Each key is the least ID owned by that entry. All its member IDs are aliases.
@@ -186,6 +198,7 @@ impl Patch {
         Ok(Self {
             format_version: FORMAT_VERSION,
             base: map.canonical_hash()?,
+            path_prefix: map.path_prefix.clone(),
             target_order: map.units.iter().map(|unit| unit.id.clone()).collect(),
             entries: BTreeMap::new(),
             retained_order: Vec::new(),

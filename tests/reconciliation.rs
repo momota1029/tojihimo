@@ -14,6 +14,7 @@ fn empty() -> SourceMap {
         format_version: FORMAT_VERSION,
         history: Vec::new(),
         snapshot: Snapshot {
+            path_prefix: String::new(),
             version: "empty".into(),
             sources: Vec::new(),
             traversal: Vec::new(),
