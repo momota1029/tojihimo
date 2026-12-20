@@ -53,7 +53,7 @@ pub struct CardPreview {
     pub clean: bool,
 }
 
-/// Scan a manuscript for display, recovering cards from incomplete TeX.
+/// Scan a manuscript for display, recovering cards from incomplete TeX or Yumark.
 pub fn preview_tex(root: impl AsRef<Path>, version: impl Into<String>) -> CardPreview {
     preview_tex_with_options(root, version, &ScanOptions::default())
 }

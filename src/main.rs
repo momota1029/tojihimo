@@ -10,7 +10,7 @@ use tojihimo::tex::{
     preview_tex_with_options, scan_tex_with_options, DiagnosticKind, ScanOptions, ScanResult,
     TexDiagnostic,
 };
-use tojihimo::{ByteRange, LookupOrder, SectionEntry, Snapshot, SourceMap};
+use tojihimo::{ByteRange, HeadingLevel, LookupOrder, SectionEntry, Snapshot, SourceMap};
 
 mod v3_cli;
 
@@ -197,7 +197,19 @@ fn write_outline(
                     |title| title.split_whitespace().collect::<Vec<_>>().join(" "),
                 );
                 let id = unit_id(*unit_index);
-                let command = heading.level.command();
+                let span = &snapshot.traversal[snapshot.units[*unit_index].spans[0]];
+                let command = if span.source_path.ends_with(".yu") {
+                    match heading.level {
+                        HeadingLevel::Section => "#",
+                        HeadingLevel::Subsection => "##",
+                        HeadingLevel::Subsubsection => "###",
+                        HeadingLevel::Paragraph => "####",
+                        HeadingLevel::Subparagraph => "#####",
+                        _ => heading.level.command(),
+                    }
+                } else {
+                    heading.level.command()
+                };
                 let star = if heading.starred { "*" } else { "" };
                 let appendix = if *in_appendix { " [appendix]" } else { "" };
                 let count = outline_unit_count(children);

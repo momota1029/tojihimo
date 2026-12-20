@@ -1,8 +1,10 @@
-//! Read-only structural scanning for a literal subset of LaTeX.
+//! Read-only structural scanning for literal LaTeX and standalone Yumark manuscripts.
 
 mod input;
 mod parser;
 mod preview;
+mod yumark;
+pub(crate) use yumark::heading as yumark_heading;
 
 pub use preview::{
     preview_tex, preview_tex_with_options, CardPreview, PreviewCard, PreviewSection,
@@ -287,7 +289,7 @@ impl ScanDiagnostics {
 pub(crate) fn is_scan_annotation(key: &str) -> bool {
     matches!(
         key,
-        PROOF_HINTS | THEOREM_LABELS | FIGURE_LABELS | FRAME | DAMAGE
+        PROOF_HINTS | THEOREM_LABELS | FIGURE_LABELS | FRAME | DAMAGE | yumark::DISPLAY
     )
 }
 
@@ -369,7 +371,7 @@ pub struct ScanOptions {
     pub base: Option<PathBuf>,
 }
 
-/// Read a root manuscript and recover units from incomplete or unsupported TeX.
+/// Read a root manuscript and recover units from literal TeX or a standalone `.yu` file.
 ///
 /// The root's directory is the working directory for literal input paths.
 /// See the README for the supported subset and recovery boundaries.
@@ -402,7 +404,12 @@ pub fn scan_tex_with_options(
         Ok(input)
     }) {
         Ok(input) => {
-            let (input, units, markers, issues) = parser::parse(input);
+            let (input, units, markers, issues) = if root.extension().is_some_and(|ext| ext == "yu")
+            {
+                yumark::parse(input)
+            } else {
+                parser::parse(input)
+            };
             assemble(input, version, units, markers, issues, initial)
         }
         Err(diagnostic) => {

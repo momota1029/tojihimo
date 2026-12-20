@@ -224,6 +224,14 @@ impl Snapshot {
                 let span = &self.traversal[unit.spans[0]];
                 let text = &sources[span.source_path.as_str()].original_text
                     [span.range.start..span.range.end];
+                if span.source_path.ends_with(".yu") && text.starts_with('#') {
+                    if unit.spans.len() != 1
+                        || crate::tex::yumark_heading(text).as_ref() != Some(heading)
+                    {
+                        return Err(format!("invalid Yumark heading metadata in units[{index}]"));
+                    }
+                    continue;
+                }
                 let command_end = text
                     .bytes()
                     .enumerate()

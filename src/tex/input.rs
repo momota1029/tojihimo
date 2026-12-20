@@ -11,7 +11,7 @@ use super::{DiagnosticKind, ScanOptions, Severity, TexDiagnostic};
 const MAX_DEPTH: usize = 64;
 const MAX_OCCURRENCES: usize = 10_000;
 const MAX_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TOKENS: usize = 1_000_000;
+pub(super) const MAX_TOKENS: usize = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {

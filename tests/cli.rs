@@ -1416,3 +1416,46 @@ fn cli_uses_base_relative_paths_for_v2_and_v3_workflows() {
     assert_eq!(&map.units[0].id, root_id);
     assert_eq!(map.units[1].fragments[0].source_path, sibling);
 }
+
+#[test]
+fn yumark_edits_and_duplicate_paragraphs_use_the_same_review_flow_as_tex() {
+    let workspace = Workspace::new();
+    let root = workspace.path("main.yu");
+    let original = "write_article manuscript::get()\n\n...\n\n# Title\n\nFirst.\n\n\\theorem:odd{A.}\n\\proof{B.}";
+    fs::write(&root, original).unwrap();
+    let preview: Value = serde_json::from_slice(&assert_success(
+        workspace.run(&["preview", "main.yu", "draft"]),
+    ))
+    .unwrap();
+    assert_eq!(preview["cards"][2]["kind"], "theorem");
+    assert_success(workspace.run(&["init", "main.yu", "v1", "first.json"]));
+    let prior = read_pair(&workspace.path("first.json"));
+    let outline = assert_success(workspace.run(&["outline", "first.json"]));
+    assert!(outline.starts_with(b"# Title ["));
+    assert_success(workspace.run(&["map", "import", "first.json", "main.map"]));
+    let edited = original.replace("First.", "First.\n\nFirst.");
+    fs::write(&root, &edited).unwrap();
+    assert_success(workspace.run(&["update", "main.yu", "v2", "first.json", "second.json"]));
+    let updated = read_pair(&workspace.path("second.json"));
+    let units = &updated.source_map.snapshot.units;
+    assert_eq!(units[3].id, prior.source_map.snapshot.units[2].id);
+    assert!(units[1].id.is_none() && units[2].id.is_none());
+    assert_success(workspace.run(&["patch", "refresh", "main.yu", "main.map", "main.patch"]));
+    let current: Value = serde_json::from_slice(&assert_success(workspace.run(&[
+        "patch",
+        "current",
+        "main.yu",
+        "main.map",
+        "main.patch",
+    ])))
+    .unwrap();
+    assert_eq!(
+        current["units"][3]["statuses"],
+        serde_json::json!(["confirmed"])
+    );
+    assert_eq!(
+        current["units"][3]["positions"][0]["source_path"],
+        "main.yu"
+    );
+    assert_eq!(fs::read_to_string(&root).unwrap(), edited);
+}

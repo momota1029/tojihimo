@@ -1,13 +1,62 @@
 # Tojihimo
 
 Tojihimo is a Rust library for versioned JSON source maps and change
-procedures for TeX manuscripts, with a command-line tool. The source-map and
+procedures for TeX and standalone Yumark manuscripts, with a command-line tool. The source-map and
 change-procedure contracts use `format_version: 2`. The confirmed-map and
 consumable-patch contracts use `format_version: 3`. Version 1 is rejected.
 Its per-file fragments and replacement records do
 not carry enough information to reconstruct traversal and correspondence
 history. Regenerate the artifacts from the original manuscripts to use
 version 2.
+
+## Tracking a Yumark manuscript
+
+Use a root file with the lowercase `.yu` extension. The Rust entry points
+`tex::scan_tex` and `tex::preview_tex`, including their options variants, and
+the following commands dispatch by that extension. The scanner only reads
+the root source. It never runs Yulang, loads modules or follows `\embed`.
+
+```sh
+tojihimo preview main.yu draft
+tojihimo init main.yu v1 first.json
+tojihimo map import first.json main.map
+
+# After editing main.yu, inspect the new v2 map or the v3 review queue.
+tojihimo update main.yu v2 first.json second.json
+tojihimo outline second.json --units
+tojihimo patch refresh main.yu main.map main.patch
+tojihimo patch current main.yu main.map main.patch
+```
+
+Use exactly one `...` line at column zero, with optional trailing whitespace.
+The preamble, separator, blank lines and line endings are preserved in the
+snapshot. Card ranges are half-open UTF-8 byte offsets and exclude the last
+line terminator. A multiline block retains its interior line endings. For
+each unit, follow its `spans` indices into `source_map.snapshot.traversal`
+in the v2 published pair. Keep that pair separate from any TeX-to-Yumark
+migration table. It contains the entire original source.
+
+Write each structural block at the start of a line. The supported subset
+includes the following forms.
+
+- `#:id Title` and `## Title` through five heading levels, mapped to section
+  through subparagraph.
+- Paragraphs separated by blank lines or by another recognized block.
+- `\theorem:key{…}`, `\lemma`, `\proposition`, `\corollary`, `\definition`,
+  `\claim`, and `\proof{…}`. Nested braced contents stay with their owner.
+  A following proof records adjacency to the theorem.
+- `\figure`, `\table`, `\wide_figure` and `\wide_table` with a braced body.
+- Display math from `$$` (optionally followed by a label) to a closing
+  `$$` at the end of a line. The whole display occupies one paragraph card
+  with the map annotation `tojihimo.yumark.display = true`.
+
+This is a source outline. Other commands remain literal paragraph text.
+Use one command block per line and keep its argument header together.
+Generated content, arbitrary Yulang expressions and custom command semantics
+require separate review. A missing or ambiguous separator, an unfinished
+display or an unbalanced braced body produces an incomplete scan. Inspect
+`preview` before initializing a map. Existing correspondence rules still
+apply, including pending IDs for ambiguous duplicate paragraphs.
 
 ## CLI
 

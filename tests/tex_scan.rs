@@ -3004,3 +3004,78 @@ fn v2_reconciles_legacy_paths_and_preserves_ids_across_a_base_change() {
     assert_eq!(shrunk.snapshot.sources, old.snapshot.sources);
     assert_eq!(shrunk.snapshot.units, old.snapshot.units);
 }
+
+#[test]
+fn yumark_uses_exact_bytes_and_keeps_body_structure_without_running_or_importing_code() {
+    let text = concat!(
+        "use mod missing\r\nbuiltin::abort \"stop\"\r\n\r\n...\r\n\r\n",
+        "#:one 第一節\r\n",
+        "段落。  \r\n続き。\r\n\r\n",
+        "## Nested\r\n",
+        "\\lemma:odd {\r\n",
+        "\\tex_literal(\"} { {\")\r\n\r\n",
+        "\\em{nested}\r\n}\r\n",
+        "\\proof{\r\nFirst.\r\n\r\nSecond.\r\n}\r\n",
+        "$$:eq\r\nx = x\r\n$$\r\n",
+        "\\figure:plot[Title]{Body}\r\n\r\n",
+        "\\embed mod missing"
+    );
+    let source = Manuscript::new(&[("main.yu", text)]);
+    let result = scan_tex(source.0.join("main.yu"), "draft");
+    assert!(result.clean, "{:?}", result.diagnostics);
+    let map = initialize_tex(result).unwrap();
+    map.validate().unwrap();
+    let snapshot = &map.snapshot;
+    assert_eq!(snapshot.sources.len(), 1);
+    let reconstructed: String = snapshot
+        .traversal
+        .iter()
+        .map(|s| &text[s.range.start..s.range.end])
+        .collect();
+    assert_eq!(reconstructed, text);
+    use UnitKind::*;
+    let units = &snapshot.units;
+    assert_eq!(
+        units.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        [Heading, Paragraph, Heading, Theorem, Proof, Paragraph, Figure, Paragraph]
+    );
+    assert_eq!(units[0].heading.as_ref().unwrap().labels, ["one"]);
+    assert_eq!(units[3].section_path.len(), 2);
+    assert_eq!(units[3].theorem_labels().collect::<Vec<_>>(), ["odd"]);
+    assert_eq!(
+        units[4].proof_of,
+        Some(ProofRelation::AdjacentImmediatelyAfter {
+            theorem_id: units[3].id.clone().unwrap()
+        })
+    );
+    assert_eq!(units[5].annotations["tojihimo.yumark.display"], true);
+    assert_eq!(units[6].figure_labels().collect::<Vec<_>>(), ["plot"]);
+    assert_eq!(fragments(snapshot, 1), [("main.yu", "段落。  \r\n続き。")]);
+    assert_eq!(
+        fragments(snapshot, 5),
+        [("main.yu", "$$:eq\r\nx = x\r\n$$")]
+    );
+    assert_eq!(fragments(snapshot, 7), [("main.yu", "\\embed mod missing")]);
+    let mut corrupted = snapshot.clone();
+    corrupted.units[0].heading.as_mut().unwrap().title = Some("other".into());
+    assert!(corrupted.validate().is_err());
+}
+
+#[test]
+fn yumark_reports_incomplete_blocks_and_ambiguous_or_missing_body() {
+    for text in [
+        "",
+        "my x = 1",
+        "...\ntext\n...\n",
+        "...\n\\proof{\nunfinished",
+        "...\n$$:tag\nx",
+    ] {
+        let source = Manuscript::new(&[("test.yu", text)]);
+        let scan = scan_tex(source.0.join("test.yu"), "draft");
+        assert!(!scan.clean, "{:?}", scan.diagnostics);
+        assert_eq!(scan.diagnostics[0].kind, DiagnosticKind::Incomplete);
+        scan.snapshot.validate().unwrap();
+        assert_eq!(scan.snapshot.sources[0].original_text, text);
+        assert!(scan.snapshot.units.iter().all(|unit| unit.is_damaged()));
+    }
+}
